@@ -1835,6 +1835,31 @@ def _preencher_campo_empregador_modal(page, item_id: str):
     time.sleep(DELAY_ENTRE_ACOES_S)
 
 
+def _limpar_texto_alerta_det(texto: str) -> str:
+    """
+    Remove ruídos de cabeçalho/rodapé do componente br-message ou do modal 'Trocar Perfil'
+    (ex.: 'Trocar Perfil', 'Mensagem de Erro', 'Fechar', 'Perfil (Obrigatório)...'),
+    preservando exatamente a mensagem de validação retornada pelo DET.
+    """
+    limpo = re.sub(r"\s+", " ", str(texto or "")).strip()
+    if not limpo:
+        return ""
+
+    # Se veio do texto inteiro do modal, recorta apenas o trecho do alerta
+    m_modal = re.search(
+        r"(?:Mensagem de Erro\s+)?(.+?)(?:\s+Fechar\b|\s+Perfil\s*\(Obrigat[oó]rio\)|$)",
+        limpo,
+        re.IGNORECASE,
+    )
+    if m_modal and ("perfil (obrigat" in limpo.lower() or "trocar perfil" in limpo.lower()):
+        limpo = m_modal.group(1).strip()
+
+    limpo = re.sub(r"^Trocar\s+Perfil\s+", "", limpo, flags=re.IGNORECASE).strip()
+    limpo = re.sub(r"^Mensagem\s+de\s+Erro\s+", "", limpo, flags=re.IGNORECASE).strip()
+    limpo = re.sub(r"\s+Fechar$", "", limpo, flags=re.IGNORECASE).strip()
+    return limpo
+
+
 def _ler_mensagem_erro_modal_trocar_perfil(page) -> tuple[Optional[str], str]:
     """
     Inspeciona alertas/mensagens de validação exclusivamente dentro do modal 'Trocar Perfil'
@@ -1845,8 +1870,12 @@ def _ler_mensagem_erro_modal_trocar_perfil(page) -> tuple[Optional[str], str]:
 
     textos_alerta: list[str] = []
     seletores_alerta = [
+        ".br-message .content",
+        ".br-message .message-body",
         ".br-message.danger",
         ".br-message.is-danger",
+        ".br-message",
+        "br-message",
         ".feedback.danger",
         ".invalid-feedback",
         "[role='alert']",
@@ -1860,7 +1889,7 @@ def _ler_mensagem_erro_modal_trocar_perfil(page) -> tuple[Optional[str], str]:
             for i in range(locs.count()):
                 el = locs.nth(i)
                 if el.is_visible():
-                    txt = re.sub(r"\s+", " ", (el.inner_text() or "")).strip()
+                    txt = _limpar_texto_alerta_det(el.inner_text() or "")
                     if txt and txt not in textos_alerta:
                         textos_alerta.append(txt)
         except Exception:
@@ -1868,7 +1897,7 @@ def _ler_mensagem_erro_modal_trocar_perfil(page) -> tuple[Optional[str], str]:
 
     if not textos_alerta and modal is not None:
         try:
-            txt_modal = re.sub(r"\s+", " ", (modal.inner_text() or "")).strip()
+            txt_modal = _limpar_texto_alerta_det(modal.inner_text() or "")
             if txt_modal:
                 textos_alerta.append(txt_modal)
         except Exception:

@@ -215,6 +215,26 @@ class TestModalTrocarPerfilClassificacao(unittest.TestCase):
         self.assertEqual(cod, "CNPJ_RECUSADO_DET")
         self.assertIn("inválido", msg)
 
+    def test_limpa_ruido_br_message_e_modal_inteiro(self):
+        msg_br = (
+            "Mensagem de Erro Não existe procuração entre J E A ASSESSORIA EMPRESARIAL LTDA e "
+            "39.407.892/0001-85 para o Domicílio Eletrônico Trabalhista Fechar"
+        )
+        self.assertEqual(
+            robo._limpar_texto_alerta_det(msg_br),
+            "Não existe procuração entre J E A ASSESSORIA EMPRESARIAL LTDA e 39.407.892/0001-85 para o Domicílio Eletrônico Trabalhista",
+        )
+
+        msg_modal = (
+            "Trocar Perfil Mensagem de Erro Não existe procuração entre J E A ASSESSORIA EMPRESARIAL LTDA e "
+            "03.509.766/0001-94 para o Domicílio Eletrônico Trabalhista Fechar Perfil (Obrigatório) "
+            "Procurador Empregador a ser Representado (Obrigatório) CancelarSelecionar"
+        )
+        self.assertEqual(
+            robo._limpar_texto_alerta_det(msg_modal),
+            "Não existe procuração entre J E A ASSESSORIA EMPRESARIAL LTDA e 03.509.766/0001-94 para o Domicílio Eletrônico Trabalhista",
+        )
+
 
 class TestCircuitBreakerEPreValidacao(unittest.TestCase):
     def _executar_sessao_simulada(self, cnpjs, resultados_por_cnpj, certs=None, consulta_ok=False):
