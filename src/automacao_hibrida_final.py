@@ -30,11 +30,29 @@ from pywinauto import Desktop
 from pywinauto.keyboard import send_keys
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+try:
+    from src.certificados import consultar_certificados_instalados_windows
+except ImportError:
+    from certificados import consultar_certificados_instalados_windows
+
 # ==============================================================================
 # CONFIGURAÇÕES E CAMINHOS
 # ==============================================================================
 URL_LOGIN = "https://det.sit.trabalho.gov.br/login"
 URL_SERVICOS = "https://det.sit.trabalho.gov.br/servicos"
+
+# Limite seguro de caminho absoluto no Windows (abaixo do MAX_PATH de 260 caracteres)
+MAX_PATH_SEGURO = 245
+
+# Classificação explícita de status: somente falhas técnicas alimentam o circuit breaker
+STATUS_FALHA_TECNICA = {"FALHA_SISTEMA", "SESSAO_EXPIRADA"}
+STATUS_NEGOCIO_NAO_TECNICO = {
+    "SEM_PROCURACAO",
+    "CNPJ_RECUSADO_DET",
+    "CNPJ_IGUAL_USUARIO_LOGADO",
+    "CERTIFICADO_NAO_INSTALADO",
+    "CERTIFICADO_EXPIRADO",
+}
 
 # ModoTeste = True: considera notificações com data <= hoje (testes).
 # Em produção, trocar para False (data >= hoje).
@@ -82,20 +100,115 @@ def obter_caminho_recurso(caminho_relativo: str) -> Path:
     return script_dir.parent / caminho_relativo
 
 
-def sanitizar_nome_pasta(cert_nome: str) -> str:
+def sanitizar_nome_pasta(cert_nome: str, max_len: int = 35) -> str:
     """
-    Sanitiza o nome do certificado para uso seguro como nome de pasta no Windows,
+    Sanitiza um texto para uso seguro como nome de pasta/arquivo no Windows,
     removendo caracteres inválidos (\\/*?:"<>|) e limitando o tamanho.
-    Exemplo: 'FALAVINHA NEXT ASSESSORIA:20791304000121' -> 'FALAVINHA NEXT ASSESSORIA_20791304000121'
     """
     if not cert_nome:
-        return "Certificado_Padrao"
+        return "Sem_Identificacao"
     nome_limpo = re.sub(r'[\\/*?:"<>|]', "_", str(cert_nome).strip())
-    nome_limpo = re.sub(r'\s+', " ", nome_limpo)
-    nome_limpo = re.sub(r'_+', "_", nome_limpo).strip(" ._")
+    nome_limpo = re.sub(r"\s+", " ", nome_limpo)
+    nome_limpo = re.sub(r"_+", "_", nome_limpo).strip(" ._")
     if not nome_limpo:
-        return "Certificado"
-    return nome_limpo[:60].strip(" ._")
+        return "Sem_Identificacao"
+    return nome_limpo[:max_len].strip(" ._") or "Sem_Identificacao"
+
+
+def montar_nome_pasta_com_cnpj(nome: str, cnpj: str = "", max_nome: int = 20) -> str:
+    """
+    Monta o nome curto de pasta no padrão '<NomeCurto até 20 chars>_<CNPJ>' (máx. 35 chars),
+    mantendo legibilidade, evitando colisão entre filiais e prevenindo estouro de MAX_PATH.
+    Também aceita strings de certificado no formato 'RAZAO SOCIAL:CNPJ'.
+    """
+    texto_nome = str(nome or "").strip()
+    doc_bruto = str(cnpj or "").strip()
+
+    if not doc_bruto and ":" in texto_nome:
+        parte_esq, parte_dir = texto_nome.rsplit(":", 1)
+        digitos_dir = re.sub(r"\D", "", parte_dir)
+        if len(digitos_dir) in (11, 14):
+            texto_nome = parte_esq.strip()
+            doc_bruto = digitos_dir
+
+    doc_limpo = re.sub(r"\D", "", doc_bruto)
+    if not doc_limpo and doc_bruto:
+        doc_limpo = sanitizar_nome_pasta(doc_bruto, max_len=14)
+
+    nome_curto = ""
+    if texto_nome:
+        nome_sanit = re.sub(r'[\\/*?:"<>|]', " ", texto_nome)
+        nome_sanit = re.sub(r"\s+", " ", nome_sanit).strip(" ._")
+        nome_curto = nome_sanit[:max_nome].strip(" ._")
+
+    if nome_curto and doc_limpo:
+        return f"{nome_curto}_{doc_limpo}"
+    if doc_limpo:
+        return doc_limpo[:35]
+    if nome_curto:
+        return sanitizar_nome_pasta(texto_nome, max_len=35)
+    return "Sem_Identificacao"
+
+
+def garantir_caminho_seguro(
+    caminho: Path,
+    limite_total: int = MAX_PATH_SEGURO,
+    evitar_sobrescrita: bool = False,
+) -> Path:
+    """
+    Garante que o caminho absoluto de qualquer arquivo individual (print ou PDF baixado)
+    não ultrapasse `limite_total` caracteres (abaixo do MAX_PATH=260 do Windows),
+    truncando automaticamente o nome do arquivo preservando a extensão.
+    """
+    caminho_abs = Path(os.path.abspath(str(caminho)))
+    caminho_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    parent_str = str(caminho_abs.parent)
+    suffix = caminho_abs.suffix
+    stem_limpo = re.sub(r'[\\/*?:"<>|]', "_", caminho_abs.stem).strip(" .") or "arquivo"
+
+    espaco_stem = limite_total - len(parent_str) - 1 - len(suffix)
+    if espaco_stem < 1:
+        espaco_stem = 1
+
+    def _construir_com_sufixo(base_stem: str, tag: str = "") -> Path:
+        disp = max(1, espaco_stem - len(tag))
+        parte = base_stem[:disp].rstrip(" ._") or "arq"
+        return caminho_abs.parent / f"{parte}{tag}{suffix}"
+
+    candidato = _construir_com_sufixo(stem_limpo)
+    if evitar_sobrescrita and candidato.exists():
+        for idx in range(2, 1000):
+            cand_alt = _construir_com_sufixo(stem_limpo, f"_{idx}")
+            if not cand_alt.exists():
+                candidato = cand_alt
+                break
+
+    return candidato
+
+
+def extrair_documento_certificado(cert_nome: str) -> str:
+    """
+    Extrai o CNPJ (14 dígitos) ou CPF (11 dígitos) de uma string de certificado.
+    """
+    if not cert_nome:
+        return ""
+    texto = str(cert_nome).strip()
+    if ":" in texto:
+        parte_doc = re.sub(r"\D", "", texto.rsplit(":", 1)[1])
+        if len(parte_doc) in (11, 14):
+            return parte_doc
+    match_cnpj = re.search(r"(?<!\d)(\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2})(?!\d)", texto)
+    if match_cnpj:
+        digitos = re.sub(r"\D", "", match_cnpj.group(1))
+        if len(digitos) == 14:
+            return digitos
+    match_cpf = re.search(r"(?<!\d)(\d{3}\.?\d{3}\.?\d{3}-?\d{2})(?!\d)", texto)
+    if match_cpf:
+        digitos = re.sub(r"\D", "", match_cpf.group(1))
+        if len(digitos) == 11:
+            return digitos
+    return ""
 
 
 def extrair_cnpj_certificado(cert_nome: str) -> str:
@@ -103,28 +216,30 @@ def extrair_cnpj_certificado(cert_nome: str) -> str:
     Extrai o CNPJ (14 dígitos) de uma string de certificado, ex.:
     'FALAVINHA NEXT ASSESSORIA EMPRESARIAL LTDA:20791304000121' -> '20791304000121'.
     """
-    if not cert_nome:
-        return ""
-    texto = str(cert_nome).strip()
-    if ":" in texto:
-        parte_doc = re.sub(r"\D", "", texto.rsplit(":", 1)[1])
-        if len(parte_doc) == 14:
-            return parte_doc
-    match = re.search(r"(?<!\d)(\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2})(?!\d)", texto)
-    if match:
-        digitos = re.sub(r"\D", "", match.group(1))
-        if len(digitos) == 14:
-            return digitos
-    return ""
+    doc = extrair_documento_certificado(cert_nome)
+    return doc if len(doc) == 14 else ""
 
 
 def eh_cnpj_do_certificado(cnpj_item: str, cert_nome: str) -> bool:
-    """Retorna True se o CNPJ informado coincidir com o CNPJ de 14 dígitos do certificado."""
-    cnpj_cert = extrair_cnpj_certificado(cert_nome)
-    if not cnpj_cert:
+    """
+    Retorna True se o documento informado coincidir com o CNPJ/CPF titular do certificado.
+    Tolera CNPJs que perderam zeros à esquerda no Excel (ex.: 13 dígitos -> zfill(14)).
+    """
+    doc_cert = extrair_documento_certificado(cert_nome)
+    if not doc_cert:
         return False
-    cnpj_doc = re.sub(r"\D", "", str(cnpj_item or ""))
-    return len(cnpj_doc) == 14 and cnpj_doc == cnpj_cert
+    doc_item = re.sub(r"\D", "", str(cnpj_item or ""))
+    if not doc_item:
+        return False
+    if len(doc_cert) == 14:
+        if len(doc_item) == 14:
+            return doc_item == doc_cert
+        if 1 <= len(doc_item) < 14 and len(doc_item) != 11:
+            return doc_item.zfill(14) == doc_cert
+        return False
+    if len(doc_cert) == 11:
+        return doc_item.zfill(11) == doc_cert if len(doc_item) <= 11 else False
+    return False
 
 
 def priorizar_proprio_certificado_no_grupo(lista_cnpjs: list[str], cert_nome: str) -> list[str]:
@@ -133,6 +248,63 @@ def priorizar_proprio_certificado_no_grupo(lista_cnpjs: list[str], cert_nome: st
     aproveitando o estado inicial 'Meu Perfil' logo após o login no DET.
     """
     return sorted(lista_cnpjs, key=lambda doc: 0 if eh_cnpj_do_certificado(doc, cert_nome) else 1)
+
+
+def resolver_certificado_windows(
+    cert_alvo: str,
+    certs_instalados: list[dict],
+) -> tuple[str, Optional[dict]]:
+    """
+    Resolve um certificado informado na planilha contra a lista de certificados instalados
+    no repositório do Windows (CurrentUser\\My), priorizando sempre certificados VALIDOS
+    sobre EXPIRADOS quando houver renovação instalada lado a lado.
+
+    Retorna:
+      - ("PADRAO", None) se `cert_alvo` estiver vazio;
+      - ("VALIDO", cert_dict) se encontrado e válido;
+      - ("EXPIRADO", cert_dict) se encontrado somente expirado;
+      - ("NAO_INSTALADO", None) se não localizado no repositório.
+    """
+    termo = str(cert_alvo or "").strip()
+    if not termo:
+        return "PADRAO", None
+
+    doc_busca = extrair_documento_certificado(termo)
+    termo_norm = re.sub(r"\s+", " ", termo).strip().lower()
+    razao_busca = re.sub(r"\s+", " ", termo.rsplit(":", 1)[0]).strip().lower() if ":" in termo else termo_norm
+
+    def _corresponde(c: dict) -> bool:
+        c_doc = re.sub(r"\D", "", str(c.get("documento") or ""))
+        c_nome = re.sub(r"\s+", " ", str(c.get("nome_completo") or "")).strip().lower()
+        c_razao = re.sub(r"\s+", " ", str(c.get("razao_social") or "")).strip().lower()
+
+        if doc_busca and c_doc:
+            if doc_busca == c_doc:
+                return True
+            if len(doc_busca) == len(c_doc) and doc_busca != c_doc:
+                return False
+
+        if termo_norm and (termo_norm == c_nome or termo_norm == c_razao):
+            return True
+
+        if not doc_busca and len(razao_busca) >= 4:
+            if razao_busca in c_razao or razao_busca in c_nome:
+                return True
+
+        return False
+
+    validos = [c for c in certs_instalados if str(c.get("status", "")).upper() == "VALIDO"]
+    expirados = [c for c in certs_instalados if str(c.get("status", "")).upper() != "VALIDO"]
+
+    for c in validos:
+        if _corresponde(c):
+            return "VALIDO", c
+
+    for c in expirados:
+        if _corresponde(c):
+            return "EXPIRADO", c
+
+    return "NAO_INSTALADO", None
 
 
 # Imagens de referência para o login físico via PyAutoGUI (procura em assets/ e fallback)
@@ -767,10 +939,8 @@ def selecionar_e_confirmar_certificado(termo_busca: str = "", timeout_segundos: 
     fim = time.time() + timeout_segundos
     tentativa = 0
 
-    # Extrai CNPJ (14 dígitos) do termo de busca se presente
-    cnpj_busca = re.sub(r"\D", "", termo_str)
-    if len(cnpj_busca) != 14:
-        cnpj_busca = ""
+    # Extrai CNPJ (14 dígitos) ou CPF (11 dígitos) do termo de busca se presente
+    cnpj_busca = extrair_documento_certificado(termo_str)
 
     while time.time() < fim:
         tentativa += 1
@@ -808,18 +978,35 @@ def selecionar_e_confirmar_certificado(termo_busca: str = "", timeout_segundos: 
                 else:
                     item_alvo = None
 
+                    tipos_permitidos_uia = {"ListItem", "DataItem", "TreeItem", "Text", "TableItem"}
+                    termo_norm = re.sub(r"\s+", " ", termo_str).strip().lower()
+                    razao_termo = (
+                        re.sub(r"\s+", " ", termo_str.rsplit(":", 1)[0]).strip().lower()
+                        if ":" in termo_str
+                        else termo_norm
+                    )
+
                     def buscar_item_na_arvore():
                         for el in janela_cert.descendants():
                             try:
+                                ctrl_type = getattr(el.element_info, "control_type", "") or ""
+                                if ctrl_type and ctrl_type not in tipos_permitidos_uia:
+                                    continue
                                 nome = el.window_text() or el.element_info.name or ""
                                 nome_limpo = nome.strip()
-                                if not nome_limpo:
+                                if len(nome_limpo) < 4:
                                     continue
-                                # Critério A: CNPJ de 14 dígitos idêntico
-                                if cnpj_busca and cnpj_busca in nome_limpo:
+                                nome_norm = re.sub(r"\s+", " ", nome_limpo).lower()
+                                nome_digitos = re.sub(r"\D", "", nome_limpo)
+                                # Critério A: CNPJ/CPF exato contido no item do certificado
+                                if cnpj_busca:
+                                    if cnpj_busca in nome_digitos:
+                                        return el
+                                    continue
+                                # Critério B: termo completo ou razão social contidos no item (sem match reverso perigoso)
+                                if len(termo_norm) >= 4 and termo_norm in nome_norm:
                                     return el
-                                # Critério B: Nome completo ou termo contido no elemento
-                                if termo_str.lower() in nome_limpo.lower() or nome_limpo.lower() in termo_str.lower():
+                                if len(razao_termo) >= 4 and razao_termo in nome_norm:
                                     return el
                             except Exception:
                                 pass
@@ -1297,16 +1484,24 @@ def _capturar_caixa_postal_fluxo(
     page,
     item_id: str,
     pasta_caixa_postal: Path,
-    formatted_dt: str,
     prefixo_arquivo: str = "",
     rotulo_log: str = "",
+    etapa_ref: Optional[list[str]] = None,
 ):
     """
     Executa a captura da Caixa Postal com o título 'Caixa Postal' posicionado no topo da tela:
     - Se aparecer o aviso amarelo de nenhuma mensagem, tira apenas 1 print e não clica no filtro.
     - Caso contrário, tira o print exibindo todas, clica em 'Exibir apenas não lidas' e tira o 2º print.
+    - Nomes de arquivo curtos e sem data repetida (a data/hora já está na pasta da execução),
+      sempre validados por `garantir_caminho_seguro`.
     """
     sufixo_log = f" [{rotulo_log}]" if rotulo_log else ""
+    doc_arquivo = re.sub(r"\D", "", str(item_id or "")) or sanitizar_nome_pasta(item_id, max_len=14)
+
+    def _set_etapa(nova_etapa: str) -> str:
+        if etapa_ref is not None and len(etapa_ref) > 0:
+            etapa_ref[0] = nova_etapa
+        return nova_etapa
 
     # Garante que o filtro esteja exibindo TODAS antes de verificar/capturar (útil ao trocar de Matriz para Filiais)
     btn_exibir_todas = page.locator(
@@ -1322,12 +1517,14 @@ def _capturar_caixa_postal_fluxo(
 
     # Se o aviso amarelo de Caixa Postal vazia estiver na tela, tira apenas 1 print e encerra
     if _tem_aviso_caixa_postal_vazia(page):
-        etapa = f"Tirando print único da Caixa Postal (sem mensagens){sufixo_log}"
+        etapa = _set_etapa(f"Tirando print único da Caixa Postal (sem mensagens){sufixo_log}")
         posicionar_titulo_caixa_postal_no_topo(page)
         _limpar_tooltips_e_cursor(page, espera_s=0.3)
         time.sleep(0.2)
 
-        caminho_print_unico = pasta_caixa_postal / f"{item_id}_{formatted_dt}_{prefixo_arquivo}parte1_sem_mensagens.jpg"
+        caminho_print_unico = garantir_caminho_seguro(
+            pasta_caixa_postal / f"{doc_arquivo}_{prefixo_arquivo}p1_sem_msg.jpg"
+        )
         page.screenshot(path=str(caminho_print_unico), type="jpeg")
         log_etapa(
             item_id,
@@ -1338,18 +1535,20 @@ def _capturar_caixa_postal_fluxo(
         return
 
     # 1. Print ANTES de clicar em 'Exibir apenas não lidas' (visão geral / todas)
-    etapa = f"Tirando print da Caixa Postal antes do filtro{sufixo_log}"
+    etapa = _set_etapa(f"Tirando print da Caixa Postal antes do filtro{sufixo_log}")
     posicionar_titulo_caixa_postal_no_topo(page)
     _limpar_tooltips_e_cursor(page, espera_s=0.3)
     time.sleep(0.2)
 
-    caminho_print_antes = pasta_caixa_postal / f"{item_id}_{formatted_dt}_{prefixo_arquivo}parte1_todas.jpg"
+    caminho_print_antes = garantir_caminho_seguro(
+        pasta_caixa_postal / f"{doc_arquivo}_{prefixo_arquivo}p1_todas.jpg"
+    )
     page.screenshot(path=str(caminho_print_antes), type="jpeg")
     log_etapa(item_id, etapa, f"Print da Caixa Postal (antes do filtro / todas){sufixo_log} realizado com sucesso: {caminho_print_antes.name}")
     time.sleep(DELAY_ENTRE_ACOES_S)
 
     # 2. Clica em 'Exibir apenas não lidas'
-    etapa = f"Filtrando por mensagens não lidas{sufixo_log}"
+    etapa = _set_etapa(f"Filtrando por mensagens não lidas{sufixo_log}")
     loc_nao_lidas_filtro = page.locator(
         "span:has-text('Exibir apenas não lidas'), "
         "a:has-text('Exibir apenas não lidas'), "
@@ -1387,7 +1586,7 @@ def _capturar_caixa_postal_fluxo(
             log_etapa(item_id, etapa, f"Aviso: opção 'Exibir apenas não lidas' não foi localizada{sufixo_log}.")
 
     # 3. Depois de filtrar: verifica se há mensagens não lidas na tela
-    etapa = f"Tirando print da Caixa Postal após o filtro{sufixo_log}"
+    etapa = _set_etapa(f"Tirando print da Caixa Postal após o filtro{sufixo_log}")
     time.sleep(0.5)
 
     loc_nao_lidas = page.locator(
@@ -1432,13 +1631,296 @@ def _capturar_caixa_postal_fluxo(
     _limpar_tooltips_e_cursor(page, espera_s=0.6)
     time.sleep(0.2)
 
-    caminho_print_depois = pasta_caixa_postal / f"{item_id}_{formatted_dt}_{prefixo_arquivo}parte2_nao_lidas.jpg"
+    caminho_print_depois = garantir_caminho_seguro(
+        pasta_caixa_postal / f"{doc_arquivo}_{prefixo_arquivo}p2_nao_lidas.jpg"
+    )
     page.screenshot(path=str(caminho_print_depois), type="jpeg")
     if tem_msg_nao_lida:
         log_etapa(item_id, etapa, f"Print da Caixa Postal (após filtro / não lidas encontradas){sufixo_log} realizado com sucesso: {caminho_print_depois.name}")
     else:
         log_etapa(item_id, etapa, f"Print da Caixa Postal (após filtro / sem não lidas){sufixo_log} realizado com sucesso: {caminho_print_depois.name}")
     time.sleep(DELAY_ENTRE_ACOES_S)
+
+
+def _obter_container_modal_trocar_perfil(page):
+    """Retorna o locator do modal 'Trocar Perfil' quando aberto, ou None."""
+    seletores_modal = [
+        "div.br-modal:has-text('Trocar Perfil')",
+        ".modal-content:has-text('Trocar Perfil')",
+        "[role='dialog']:has-text('Trocar Perfil')",
+        ".br-modal-content:has-text('Trocar Perfil')",
+        ".modal:has-text('Trocar Perfil')",
+    ]
+    for sel in seletores_modal:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                return loc
+        except Exception:
+            pass
+    return None
+
+
+def _modal_trocar_perfil_visivel(page) -> bool:
+    """Verifica se o modal 'Trocar Perfil' continua aberto na tela."""
+    if _obter_container_modal_trocar_perfil(page) is not None:
+        return True
+    try:
+        titulo = page.get_by_text("Trocar Perfil", exact=True).first
+        btn_sel = page.locator("button:has-text('Selecionar')").first
+        return (
+            titulo.count() > 0
+            and titulo.is_visible()
+            and btn_sel.count() > 0
+            and btn_sel.is_visible()
+        )
+    except Exception:
+        return False
+
+
+def _fechar_modal_trocar_perfil(page):
+    """Fecha o modal 'Trocar Perfil' via botão Cancelar, com fallback no botão fechar (×) ou ESC."""
+    try:
+        modal = _obter_container_modal_trocar_perfil(page)
+        escopo = modal if modal is not None else page
+
+        btn_cancelar = escopo.locator("button:has-text('Cancelar')").first
+        if btn_cancelar.count() > 0 and btn_cancelar.is_visible():
+            time.sleep(DELAY_ENTRE_ACOES_S)
+            btn_cancelar.click()
+            fim = time.time() + 3.0
+            while time.time() < fim:
+                if not _modal_trocar_perfil_visivel(page):
+                    time.sleep(DELAY_ENTRE_ACOES_S)
+                    return
+                time.sleep(0.2)
+
+        if _modal_trocar_perfil_visivel(page):
+            btn_fechar = escopo.locator(
+                "button.close, .br-modal-header button, button[aria-label*='Fechar' i], "
+                "button:has(i.fa-times), button:has(i.fa-xmark)"
+            ).first
+            if btn_fechar.count() > 0 and btn_fechar.is_visible():
+                btn_fechar.click()
+                time.sleep(0.6)
+
+        if _modal_trocar_perfil_visivel(page):
+            page.keyboard.press("Escape")
+            time.sleep(0.5)
+    except Exception as e:
+        logger.debug(f"[TROCAR PERFIL] Aviso ao fechar modal: {e}")
+
+
+def _selecionar_opcao_dropdown_perfil(page, modo: str, perfil_ref: list) -> bool:
+    """
+    Seleciona explicitamente o perfil no dropdown do modal 'Trocar Perfil':
+    - modo='PROCURADOR': seleciona 'Procurador' pelo texto exato no painel do ng-select.
+    - modo='PROPRIO': seleciona o perfil próprio ('Empregador' / 'Meu Perfil' / titular).
+    Evita a dessincronização por contagem cega de ArrowDown após Cancelar.
+    """
+    modal = _obter_container_modal_trocar_perfil(page)
+    escopo = modal if modal is not None else page
+
+    dropdown_perfil = escopo.locator("ng-select, .br-select, span.ng-arrow-wrapper").first
+    dropdown_perfil.wait_for(state="visible", timeout=10000)
+    dropdown_perfil.click()
+    time.sleep(DELAY_ENTRE_ACOES_S)
+
+    if modo == "PROCURADOR":
+        padrao = re.compile(r"^\s*procurador\s*$", re.IGNORECASE)
+        padrao_parcial = re.compile(r"procurador", re.IGNORECASE)
+    else:
+        padrao = re.compile(r"^\s*(empregador|meu\s+perfil|titular|pr[oó]prio)\s*$", re.IGNORECASE)
+        padrao_parcial = re.compile(r"(empregador|meu\s+perfil|titular|contribuinte)", re.IGNORECASE)
+
+    # 1. Tenta clicar diretamente na opção visível no painel do dropdown (ng-dropdown-panel fica no body)
+    opcoes = page.locator(".ng-dropdown-panel .ng-option, [role='option'], .br-list .br-item")
+    try:
+        qtd = opcoes.count()
+        melhor_fallback = None
+        for i in range(qtd):
+            op = opcoes.nth(i)
+            if not op.is_visible():
+                continue
+            txt = (op.inner_text() or "").strip()
+            if not txt:
+                continue
+            if padrao.search(txt):
+                op.click()
+                time.sleep(DELAY_ENTRE_ACOES_S)
+                return True
+            if melhor_fallback is None and padrao_parcial.search(txt):
+                melhor_fallback = op
+        if melhor_fallback is not None:
+            melhor_fallback.click()
+            time.sleep(DELAY_ENTRE_ACOES_S)
+            return True
+        # No modo PROPRIO, se existir uma opção visível diferente de Procurador, usa a primeira
+        if modo == "PROPRIO":
+            for i in range(qtd):
+                op = opcoes.nth(i)
+                if not op.is_visible():
+                    continue
+                txt = (op.inner_text() or "").strip()
+                if txt and "procurador" not in txt.lower():
+                    op.click()
+                    time.sleep(DELAY_ENTRE_ACOES_S)
+                    return True
+    except Exception as e:
+        logger.debug(f"[TROCAR PERFIL] Aviso ao ler opções do dropdown ({modo}): {e}")
+
+    # 2. Fallback via busca digitada no ng-select (somente PROCURADOR) ou teclado legado
+    if modo == "PROCURADOR":
+        try:
+            combo = escopo.locator("ng-select input, input[role='combobox']").first
+            if combo.count() > 0 and combo.is_visible():
+                combo.fill("Procurador")
+                time.sleep(0.4)
+                page.keyboard.press("Enter")
+                time.sleep(DELAY_ENTRE_ACOES_S)
+                return True
+        except Exception:
+            pass
+
+        passos = 1 if perfil_ref[0] == 0 else 2
+        for _ in range(passos):
+            page.keyboard.press("ArrowDown")
+            time.sleep(DELAY_ENTRE_ACOES_S)
+        page.keyboard.press("Enter")
+        time.sleep(DELAY_ENTRE_ACOES_S)
+        return True
+
+    return False
+
+
+def _preencher_campo_empregador_modal(page, item_id: str):
+    """Localiza o campo 'Empregador a ser Representado' dentro do modal e digita o CNPJ/CPF."""
+    modal = _obter_container_modal_trocar_perfil(page)
+    escopo = modal if modal is not None else page
+
+    seletores_input = [
+        "input[formcontrolname*='empregador' i]",
+        "input[formcontrolname*='cnpj' i]",
+        "input[formcontrolname*='ni' i]",
+        "input[placeholder*='CNPJ' i]",
+        "input[placeholder*='Empregador' i]",
+        "input:not([role='combobox']):not([type='hidden']):not([type='checkbox']):not([type='radio'])",
+    ]
+    for sel in seletores_input:
+        try:
+            candidatos = escopo.locator(sel)
+            for idx in range(candidatos.count() - 1, -1, -1):
+                inp = candidatos.nth(idx)
+                if inp.is_visible() and inp.is_enabled():
+                    inp.click()
+                    time.sleep(0.2)
+                    try:
+                        inp.fill("")
+                    except Exception:
+                        page.keyboard.press("Control+A")
+                        page.keyboard.press("Backspace")
+                    time.sleep(0.2)
+                    page.keyboard.type(item_id, delay=100)
+                    time.sleep(DELAY_ENTRE_ACOES_S)
+                    return
+        except Exception:
+            continue
+
+    # Fallback via Tab (comportamento legado)
+    page.keyboard.press("Tab")
+    time.sleep(DELAY_ENTRE_ACOES_S)
+    page.keyboard.press("Control+A")
+    page.keyboard.press("Backspace")
+    page.keyboard.type(item_id, delay=100)
+    time.sleep(DELAY_ENTRE_ACOES_S)
+
+
+def _ler_mensagem_erro_modal_trocar_perfil(page) -> tuple[Optional[str], str]:
+    """
+    Inspeciona alertas/mensagens de validação exclusivamente dentro do modal 'Trocar Perfil'
+    (ou em componentes de alerta visíveis) e classifica o retorno do DET.
+    """
+    modal = _obter_container_modal_trocar_perfil(page)
+    escopo = modal if modal is not None else page
+
+    textos_alerta: list[str] = []
+    seletores_alerta = [
+        ".br-message.danger",
+        ".br-message.is-danger",
+        ".feedback.danger",
+        ".invalid-feedback",
+        "[role='alert']",
+        ".alert-danger",
+        ".message-body",
+        ".feedback",
+    ]
+    for sel in seletores_alerta:
+        try:
+            locs = escopo.locator(sel)
+            for i in range(locs.count()):
+                el = locs.nth(i)
+                if el.is_visible():
+                    txt = re.sub(r"\s+", " ", (el.inner_text() or "")).strip()
+                    if txt and txt not in textos_alerta:
+                        textos_alerta.append(txt)
+        except Exception:
+            pass
+
+    if not textos_alerta and modal is not None:
+        try:
+            txt_modal = re.sub(r"\s+", " ", (modal.inner_text() or "")).strip()
+            if txt_modal:
+                textos_alerta.append(txt_modal)
+        except Exception:
+            pass
+
+    padrao_proprio = re.compile(
+        r"(cnpj|cpf)?\s*deve\s+ser\s+diferente\s+do\s+usu[aá]rio\s+logado",
+        re.IGNORECASE,
+    )
+    padrao_invalido = re.compile(r"(cnpj|cpf)\s+inv[aá]lido", re.IGNORECASE)
+    padrao_sem_proc = re.compile(
+        r"(n[ãa]o\s+existe\s+procura[çc][ãa]o|sem\s+procura[çc][ãa]o|procura[çc][ãa]o|"
+        r"v[íi]nculo|n[ãa]o\s+encontrado|n[ãa]o\s+autorizado|perfil\s+n[ãa]o)",
+        re.IGNORECASE,
+    )
+
+    for txt in textos_alerta:
+        if padrao_proprio.search(txt):
+            return "PROPRIO_USUARIO", txt
+    for txt in textos_alerta:
+        if padrao_invalido.search(txt):
+            return "CNPJ_RECUSADO_DET", txt
+    for txt in textos_alerta:
+        if padrao_sem_proc.search(txt):
+            return "SEM_PROCURACAO", txt
+
+    return None, ""
+
+
+def _aguardar_resultado_trocar_perfil(page, timeout_s: float = 8.0) -> tuple[str, str]:
+    """
+    Aguarda ativamente (sem sleep fixo de 2s) a resposta do DET após clicar em 'Selecionar'
+    no modal 'Trocar Perfil', encerrando assim que o modal fechar ou surgir alerta de validação.
+    """
+    inicio = time.time()
+    while time.time() - inicio < timeout_s:
+        codigo_erro, texto_erro = _ler_mensagem_erro_modal_trocar_perfil(page)
+        if codigo_erro:
+            return codigo_erro, texto_erro
+
+        if not _modal_trocar_perfil_visivel(page):
+            time.sleep(0.35)
+            if not _modal_trocar_perfil_visivel(page):
+                return "SUCESSO", ""
+
+        time.sleep(0.25)
+
+    codigo_erro, texto_erro = _ler_mensagem_erro_modal_trocar_perfil(page)
+    if codigo_erro:
+        return codigo_erro, texto_erro
+
+    return "TIMEOUT", "Tempo limite aguardando resposta ao trocar perfil no DET"
 
 
 def processar_item_det(
@@ -1462,90 +1944,128 @@ def processar_item_det(
     4. Abre Notificações, confere datas, tira prints e baixa anexos.
     5. Retorna à tela de Serviços.
     """
+    etapa_ref = ["Início"]
     etapa = "Início"
+    pasta_item: Optional[Path] = None
+    doc_arquivo = re.sub(r"\D", "", str(item_id or "")) or sanitizar_nome_pasta(item_id, max_len=14)
+
+    def _marcar_etapa(nova: str) -> str:
+        nonlocal etapa
+        etapa = nova
+        etapa_ref[0] = nova
+        return nova
+
     try:
-        etapa = "Lendo o item da planilha"
+        _marcar_etapa("Lendo o item da planilha")
         log_etapa(item_id, etapa, "Iniciando o processamento do item")
 
         if sessao_det_expirada(page):
             logger.warning(f"[{item_id}] [SESSÃO] Sessão do DET/Gov.br expirada ou encerrada antes de iniciar o item.")
             return False, "SESSAO_EXPIRADA", "Sessão do DET/Gov.br expirada ou fechada"
 
-        etapa = "Aguardando a tela de serviços"
+        _marcar_etapa("Aguardando a tela de serviços")
         page.locator(".cardListItem:has(span.title:has-text('CAIXA POSTAL'))").wait_for(state="visible", timeout=60000)
         time.sleep(DELAY_ENTRE_ACOES_S)
         rolar_pagina_para_o_topo(page)
 
         if eh_proprio_certificado and perfil_ref[0] == 0:
-            etapa = "Mantendo perfil próprio do certificado"
+            _marcar_etapa("Mantendo perfil próprio do certificado")
             log_etapa(
                 item_id,
                 etapa,
                 "CNPJ coincide com o titular do certificado; mantendo 'Meu Perfil' sem acessar 'Trocar Perfil'.",
             )
-        else:
-            etapa = "Trocando de perfil"
+        elif eh_proprio_certificado and perfil_ref[0] > 0:
+            _marcar_etapa("Retornando ao perfil próprio do certificado")
             btn_trocar_perfil = page.locator("button:has-text('Trocar Perfil')").first
             btn_trocar_perfil.wait_for(state="visible", timeout=20000)
             time.sleep(DELAY_ENTRE_ACOES_S)
             btn_trocar_perfil.click()
-            time.sleep(2)
+            time.sleep(1.5)
 
-            # Clica no dropdown de seleção de perfil e navega via teclado como no PAD
-            dropdown_perfil = page.locator("ng-select, .br-select, span.ng-arrow-wrapper").first
-            dropdown_perfil.click()
-            time.sleep(DELAY_ENTRE_ACOES_S)
-
-            if perfil_ref[0] == 0:
-                perfil_ref[0] += 1
-                page.keyboard.press("ArrowDown")
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                page.keyboard.press("Enter")
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                page.keyboard.press("Tab")
+            if _selecionar_opcao_dropdown_perfil(page, "PROPRIO", perfil_ref):
+                modal_atual = _obter_container_modal_trocar_perfil(page)
+                escopo_btn = modal_atual if modal_atual is not None else page
+                escopo_btn.locator("button:has-text('Selecionar')").first.click()
+                res_proprio, msg_proprio = _aguardar_resultado_trocar_perfil(page, timeout_s=8.0)
+                if res_proprio == "SUCESSO":
+                    perfil_ref[0] = 0
+                    log_etapa(item_id, etapa, "Perfil retornado para o titular do certificado com sucesso.")
+                else:
+                    _fechar_modal_trocar_perfil(page)
+                    logger.warning(f"[{item_id}] [VALIDAÇÃO] Não foi possível retornar ao perfil próprio: {msg_proprio}")
+                    return False, "CNPJ_IGUAL_USUARIO_LOGADO", msg_proprio or "Não foi possível retornar ao perfil próprio"
             else:
-                page.keyboard.press("ArrowDown")
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                page.keyboard.press("ArrowDown")
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                page.keyboard.press("Enter")
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                page.keyboard.press("Tab")
-
+                _fechar_modal_trocar_perfil(page)
+                return False, "CNPJ_IGUAL_USUARIO_LOGADO", "Opção de perfil próprio não localizada no modal Trocar Perfil"
+        else:
+            _marcar_etapa("Trocando de perfil")
+            btn_trocar_perfil = page.locator("button:has-text('Trocar Perfil')").first
+            btn_trocar_perfil.wait_for(state="visible", timeout=20000)
             time.sleep(DELAY_ENTRE_ACOES_S)
-            page.keyboard.type(item_id, delay=100)
-            time.sleep(DELAY_ENTRE_ACOES_S)
+            btn_trocar_perfil.click()
+            time.sleep(1.5)
 
-            etapa = "Selecionando o perfil e validando CNPJ"
-            page.locator("button:has-text('Selecionar')").first.click()
-            time.sleep(2)
+            _selecionar_opcao_dropdown_perfil(page, "PROCURADOR", perfil_ref)
+            _preencher_campo_empregador_modal(page, item_id)
 
-            # 1. Verifica se o DET rejeitou por CNPJ inválido
-            msg_invalido = page.get_by_text(re.compile(r"CNPJ\s+inv.lido", re.IGNORECASE))
-            if msg_invalido.count() > 0 and msg_invalido.first.is_visible():
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                page.locator("button:has-text('Cancelar')").first.click()
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                logger.warning(f"[{item_id}] [VALIDAÇÃO] CNPJ recusado pelo DET, item ignorado.")
+            _marcar_etapa("Selecionando o perfil e validando CNPJ")
+            modal_atual = _obter_container_modal_trocar_perfil(page)
+            escopo_btn = modal_atual if modal_atual is not None else page
+            escopo_btn.locator("button:has-text('Selecionar')").first.click()
+
+            res_perfil, msg_det = _aguardar_resultado_trocar_perfil(page, timeout_s=8.0)
+
+            if res_perfil == "SUCESSO":
+                perfil_ref[0] = 1
+            elif res_perfil == "PROPRIO_USUARIO":
+                if perfil_ref[0] == 0:
+                    logger.info(
+                        f"[{item_id}] [VALIDAÇÃO] DET informou '{msg_det}'. "
+                        "Sessão já está no perfil próprio; fechando modal e prosseguindo normalmente."
+                    )
+                    _fechar_modal_trocar_perfil(page)
+                else:
+                    logger.info(
+                        f"[{item_id}] [VALIDAÇÃO] DET informou '{msg_det}'. "
+                        "Alternando modal para o perfil próprio do certificado..."
+                    )
+                    trocou_para_proprio = False
+                    if _selecionar_opcao_dropdown_perfil(page, "PROPRIO", perfil_ref):
+                        modal_atual = _obter_container_modal_trocar_perfil(page)
+                        escopo_btn = modal_atual if modal_atual is not None else page
+                        escopo_btn.locator("button:has-text('Selecionar')").first.click()
+                        res_p2, _ = _aguardar_resultado_trocar_perfil(page, timeout_s=8.0)
+                        if res_p2 == "SUCESSO":
+                            perfil_ref[0] = 0
+                            trocou_para_proprio = True
+                            log_etapa(item_id, etapa, "Alternado para perfil próprio com sucesso; prosseguindo com capturas.")
+                    if not trocou_para_proprio:
+                        _fechar_modal_trocar_perfil(page)
+                        logger.warning(f"[{item_id}] [VALIDAÇÃO] {msg_det} (não foi possível alternar para perfil próprio).")
+                        return False, "CNPJ_IGUAL_USUARIO_LOGADO", msg_det or "CNPJ deve ser diferente do usuário logado"
+            elif res_perfil == "CNPJ_RECUSADO_DET":
+                _fechar_modal_trocar_perfil(page)
+                detalhe_msg = msg_det or "DET indicou CNPJ inválido"
+                logger.warning(f"[{item_id}] [VALIDAÇÃO] CNPJ recusado pelo DET ({detalhe_msg}), item ignorado.")
                 if progress_callback:
                     progress_callback(idx_item, total_itens, f"Item {idx_item}/{total_itens} inválido no DET")
-                return False, "CNPJ_RECUSADO_DET", "DET indicou CNPJ inválido"
-
-            # 2. Verifica se o DET acusou falta de procuração ou vínculo
-            msg_sem_procuracao = page.get_by_text(re.compile(r"(procura..o|v.nculo|n.o\s+encontrado|n.o\s+autorizado|perfil\s+n.o)", re.IGNORECASE))
-            if msg_sem_procuracao.count() > 0 and msg_sem_procuracao.first.is_visible():
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                page.locator("button:has-text('Cancelar')").first.click()
-                time.sleep(DELAY_ENTRE_ACOES_S)
-                logger.warning(f"[{item_id}] [VALIDAÇÃO] Sem procuração ou vínculo no DET para o CNPJ.")
+                return False, "CNPJ_RECUSADO_DET", detalhe_msg
+            elif res_perfil == "SEM_PROCURACAO":
+                _fechar_modal_trocar_perfil(page)
+                detalhe_msg = msg_det or "Não foi encontrado procurador/vínculo no DET"
+                logger.warning(f"[{item_id}] [VALIDAÇÃO] Sem procuração ou vínculo no DET: {detalhe_msg}")
                 if progress_callback:
                     progress_callback(idx_item, total_itens, f"Item {idx_item}/{total_itens} sem procuração")
-                return False, "SEM_PROCURACAO", "Não foi encontrado procurador/vínculo no DET"
+                return False, "SEM_PROCURACAO", detalhe_msg
+            else:
+                _fechar_modal_trocar_perfil(page)
+                logger.error(f"[{item_id}] [VALIDAÇÃO] Falha ao aguardar confirmação de Trocar Perfil: {msg_det}")
+                return False, "FALHA_SISTEMA", msg_det or "Tempo limite aguardando confirmação de Trocar Perfil"
 
-        # Criação de pastas do item
-        etapa = "Criando a pasta do item"
-        nome_pasta = sanitizar_nome_pasta(nome_empresa) if nome_empresa else item_id
+        # Criação de pastas do item no padrão '<NomeCurto até 20 chars>_<CNPJ>' (máx. 35 chars)
+        _marcar_etapa("Criando a pasta do item")
+        nome_pasta = montar_nome_pasta_com_cnpj(nome_empresa, item_id)
         pasta_item = screenshots_dir / nome_pasta
         pasta_caixa_postal = pasta_item / "CaixaPostal"
         pasta_notificacao = pasta_item / "Notificacao"
@@ -1557,13 +2077,12 @@ def processar_item_det(
         time.sleep(DELAY_ENTRE_ACOES_S)
 
         # --- CAIXA POSTAL ---
-        etapa = "Abrindo a Caixa Postal"
+        _marcar_etapa("Abrindo a Caixa Postal")
         time.sleep(DELAY_ENTRE_ACOES_S)
         card_cp = page.locator(".cardListItem:has(span.title:has-text('CAIXA POSTAL'))")
         card_cp.wait_for(state="visible", timeout=30000)
         card_cp.click()
         time.sleep(2)
-        formatted_dt = datetime.now().strftime("%d%m%Y_%H%M%S")
 
         # Aguarda a tela da Caixa Postal carregar
         try:
@@ -1579,26 +2098,29 @@ def processar_item_det(
                 page=page,
                 item_id=item_id,
                 pasta_caixa_postal=pasta_caixa_postal,
-                formatted_dt=formatted_dt,
                 prefixo_arquivo="matriz_",
                 rotulo_log="Matriz",
+                etapa_ref=etapa_ref,
             )
             if _selecionar_perfil_caixa_postal(page, item_id, "Filiais"):
                 _capturar_caixa_postal_fluxo(
                     page=page,
                     item_id=item_id,
                     pasta_caixa_postal=pasta_caixa_postal,
-                    formatted_dt=formatted_dt,
                     prefixo_arquivo="filiais_",
                     rotulo_log="Filiais",
+                    etapa_ref=etapa_ref,
                 )
         else:
             _capturar_caixa_postal_fluxo(
                 page=page,
                 item_id=item_id,
                 pasta_caixa_postal=pasta_caixa_postal,
-                formatted_dt=formatted_dt,
+                etapa_ref=etapa_ref,
             )
+
+        # Limpa etapa auxiliar da Caixa Postal para que as etapas seguintes usem `etapa` diretamente
+        etapa_ref[0] = ""
 
         # Volta para a tela de Serviços
         time.sleep(DELAY_ENTRE_ACOES_S)
@@ -1713,7 +2235,7 @@ def processar_item_det(
             except Exception:
                 pass
 
-            caminho_print_1 = pasta_notificacao / f"{item_id}_{formatted_dt}_parte1.jpg"
+            caminho_print_1 = garantir_caminho_seguro(pasta_notificacao / f"{doc_arquivo}_p1.jpg")
             page.screenshot(path=str(caminho_print_1), type="jpeg")
             log_etapa(
                 item_id,
@@ -1786,7 +2308,7 @@ def processar_item_det(
             except Exception:
                 pass
 
-            caminho_print_1 = pasta_notificacao / f"{item_id}_{formatted_dt}_parte1.jpg"
+            caminho_print_1 = garantir_caminho_seguro(pasta_notificacao / f"{doc_arquivo}_p1.jpg")
             page.screenshot(path=str(caminho_print_1), type="jpeg")
             log_etapa(
                 item_id,
@@ -1842,7 +2364,7 @@ def processar_item_det(
                 linhas_ja_capturadas.add(0)
 
             # Tira o print com a tabela rolada para o topo
-            caminho_print_2 = pasta_notificacao / f"{item_id}_{formatted_dt}_parte2.jpg"
+            caminho_print_2 = garantir_caminho_seguro(pasta_notificacao / f"{doc_arquivo}_p2.jpg")
             page.screenshot(path=str(caminho_print_2), type="jpeg")
             log_etapa(
                 item_id,
@@ -1896,7 +2418,7 @@ def processar_item_det(
                     except Exception:
                         linhas_ja_capturadas.add(idx)
 
-                    caminho_print_n = pasta_notificacao / f"{item_id}_{formatted_dt}_parte{num_print}.jpg"
+                    caminho_print_n = garantir_caminho_seguro(pasta_notificacao / f"{doc_arquivo}_p{num_print}.jpg")
                     page.screenshot(path=str(caminho_print_n), type="jpeg")
                     log_etapa(
                         item_id,
@@ -1942,12 +2464,11 @@ def processar_item_det(
                                 log_etapa(item_id, etapa, f"Linha {idx}: clique no botão de download realizado")
 
                             download = download_info.value
-                            sug_name = download.suggested_filename
-                            destino_final = pasta_arquivos_baixados / sug_name
-                            if destino_final.exists():
-                                stem = destino_final.stem
-                                ext = destino_final.suffix
-                                destino_final = pasta_arquivos_baixados / f"{stem}_linha_{idx}{ext}"
+                            sug_name = download.suggested_filename or f"{doc_arquivo}_linha_{idx}.pdf"
+                            destino_final = garantir_caminho_seguro(
+                                pasta_arquivos_baixados / sug_name,
+                                evitar_sobrescrita=True,
+                            )
 
                             download.save_as(str(destino_final))
                             time.sleep(DELAY_ENTRE_ACOES_S)
@@ -1988,7 +2509,7 @@ def processar_item_det(
             except Exception:
                 pass
 
-            caminho_print_1 = pasta_notificacao / f"{item_id}_{formatted_dt}_parte1.jpg"
+            caminho_print_1 = garantir_caminho_seguro(pasta_notificacao / f"{doc_arquivo}_p1.jpg")
             page.screenshot(path=str(caminho_print_1), type="jpeg")
             log_etapa(item_id, etapa, f"Print único da tela de Notificação (sem notificações) realizado com sucesso: {caminho_print_1.name}")
             time.sleep(DELAY_ENTRE_ACOES_S)
@@ -2012,14 +2533,20 @@ def processar_item_det(
         return True, "SUCESSO", f"{qtd_arquivos} arquivo(s) guardado(s)"
 
     except Exception as e:
+        etapa_atual = etapa_ref[0] if etapa_ref and etapa_ref[0] else etapa
         if sessao_det_expirada(page):
-            logger.warning(f"[{item_id}] [{etapa}] Sessão do DET/Gov.br expirada ou fechada detectada: {e}")
-            return False, "SESSAO_EXPIRADA", f"Sessão expirada na etapa '{etapa}': {e}"
+            logger.warning(f"[{item_id}] [{etapa_atual}] Sessão do DET/Gov.br expirada ou fechada detectada: {e}")
+            return False, "SESSAO_EXPIRADA", f"Sessão expirada na etapa '{etapa_atual}': {e}"
 
-        logger.error(f"[{item_id}] [{etapa}] Falha crítica: {e}")
+        logger.error(f"[{item_id}] [{etapa_atual}] Falha crítica: {e}")
         try:
-            pasta_item.mkdir(parents=True, exist_ok=True)
-            caminho_erro_item = pasta_item / f"erro_etapa_{sanitizar_nome_pasta(etapa)}.jpg"
+            pasta_erro = pasta_item if pasta_item is not None else (
+                screenshots_dir / montar_nome_pasta_com_cnpj(nome_empresa, item_id)
+            )
+            pasta_erro.mkdir(parents=True, exist_ok=True)
+            caminho_erro_item = garantir_caminho_seguro(
+                pasta_erro / f"erro_{sanitizar_nome_pasta(etapa_atual, max_len=25)}.jpg"
+            )
             page.screenshot(path=str(caminho_erro_item), type="jpeg")
             logger.info(f"[{item_id}] [COMPROVANTE] Screenshot do erro salvo em: {caminho_erro_item.name}")
         except Exception:
@@ -2029,9 +2556,9 @@ def processar_item_det(
         except Exception:
             pass
         if sessao_det_expirada(page):
-            logger.warning(f"[{item_id}] [{etapa}] Redirecionamento para login após erro confirma sessão expirada.")
-            return False, "SESSAO_EXPIRADA", f"Sessão expirada na etapa '{etapa}': {e}"
-        return False, "FALHA_SISTEMA", f"Erro na etapa '{etapa}': {e}"
+            logger.warning(f"[{item_id}] [{etapa_atual}] Redirecionamento para login após erro confirma sessão expirada.")
+            return False, "SESSAO_EXPIRADA", f"Sessão expirada na etapa '{etapa_atual}': {e}"
+        return False, "FALHA_SISTEMA", f"Erro na etapa '{etapa_atual}': {e}"
 
 
 def processar_item_det_com_retry(
@@ -2147,6 +2674,7 @@ def salvar_relatorio_execucao(base_dir: Path, execucao_dt_str: str, itens: list[
 
     fill_sucesso = PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid")
     fill_2fa = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+    fill_negocio = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
     fill_falha = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
 
     for it in itens:
@@ -2171,8 +2699,15 @@ def salvar_relatorio_execucao(base_dir: Path, execucao_dt_str: str, itens: list[
         status_cell = ws.cell(row=row_idx, column=8)
         if it.status_final == "SUCESSO":
             status_cell.fill = fill_sucesso
-        elif it.status_final == "EXIGE_2FA":
+        elif it.status_final in (
+            "EXIGE_2FA",
+            "CERTIFICADO_NAO_INSTALADO",
+            "CERTIFICADO_EXPIRADO",
+            "CNPJ_IGUAL_USUARIO_LOGADO",
+        ):
             status_cell.fill = fill_2fa
+        elif it.status_final in ("SEM_PROCURACAO", "CNPJ_RECUSADO_DET"):
+            status_cell.fill = fill_negocio
         elif it.status_final in ("FALHA_SISTEMA", "NAO_EXECUTADO"):
             status_cell.fill = fill_falha
 
@@ -2268,9 +2803,17 @@ def salvar_planilha_pendentes(base_dir: Path, itens: list[ItemExecucao]) -> Opti
         return None
 
 
+def _obter_item_mapa(mapa_itens: dict, cert_chave_mapa: str, doc: str) -> Optional[ItemExecucao]:
+    """Busca o ItemExecucao usando chave composta (cert_chave, doc) com fallback para doc simples."""
+    chave = (cert_chave_mapa, doc)
+    if chave in mapa_itens:
+        return mapa_itens[chave]
+    return mapa_itens.get(doc)
+
+
 def registrar_pulo_2fa(
     lista_cnpjs: list[str],
-    mapa_itens: dict[str, ItemExecucao],
+    mapa_itens: dict,
     nome_cert_exibicao: str,
     rodada: int,
     num_grupo: int,
@@ -2282,6 +2825,7 @@ def registrar_pulo_2fa(
     execucao_dt_str: str,
     pagina_2fa=None,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    cert_chave_mapa: str = "",
 ):
     """
     Registra o pulo imediato de um certificado que exibiu a tela de Verificação em duas etapas (2FA).
@@ -2298,7 +2842,7 @@ def registrar_pulo_2fa(
     logger.warning("=" * 80)
 
     pasta_cert.mkdir(parents=True, exist_ok=True)
-    caminho_print_2fa = pasta_cert / "01_necessita_confirmacao_identidade_2fa.png"
+    caminho_print_2fa = garantir_caminho_seguro(pasta_cert / "01_necessita_confirmacao_2fa.png")
     try:
         salvo = False
         if pagina_2fa and not pagina_2fa.is_closed():
@@ -2323,7 +2867,9 @@ def registrar_pulo_2fa(
         logger.warning(f"[COMPROVANTE] Não foi possível salvar screenshot de 2FA: {e_shot}")
 
     for doc in lista_cnpjs:
-        it = mapa_itens[doc]
+        it = _obter_item_mapa(mapa_itens, cert_chave_mapa, doc.strip())
+        if it is None:
+            continue
         status_code = "EXIGE_2FA"
         status_exibicao = "Necessita confirmação de identidade"
         msg = "Necessita confirmação de identidade (2FA Gov.br)"
@@ -2380,42 +2926,74 @@ def encerrar_sessao_det_navegador(
             pass
 
 
+def _marcar_itens_grupo_status(
+    lista_cnpjs_pendentes: list[str],
+    mapa_itens: dict,
+    rodada: int,
+    status_code: str,
+    msg: str,
+    item_global_counter: list[int],
+    total_itens: int,
+    texto_progresso: str,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    cert_chave_mapa: str = "",
+):
+    """Registra um status uniforme para os itens pendentes de um grupo de certificado."""
+    qtd_validos = 0
+    agora = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    for doc in lista_cnpjs_pendentes:
+        doc_limpo = doc.strip()
+        if not doc_limpo:
+            continue
+        it = _obter_item_mapa(mapa_itens, cert_chave_mapa, doc_limpo)
+        if it is None:
+            continue
+        if rodada == 1:
+            it.status_t1 = status_code
+            it.detalhe_t1 = msg
+        else:
+            it.status_t2 = status_code
+            it.detalhe_t2 = msg
+        it.status_final = status_code
+        it.data_hora = agora
+        qtd_validos += 1
+
+    item_global_counter[0] += qtd_validos
+    if progress_callback:
+        progress_callback(item_global_counter[0], total_itens, texto_progresso)
+
+
 def _marcar_itens_pendentes_nao_executados(
     lista_cnpjs_pendentes: list[str],
-    mapa_itens: dict[str, ItemExecucao],
+    mapa_itens: dict,
     rodada: int,
     msg: str,
     item_global_counter: list[int],
     total_itens: int,
     texto_progresso: str,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    cert_chave_mapa: str = "",
 ):
     """Registra itens ainda não processados como NAO_EXECUTADO após falha na abertura/renovação de sessão."""
-    for doc in lista_cnpjs_pendentes:
-        doc_limpo = doc.strip()
-        if not doc_limpo or doc_limpo not in mapa_itens:
-            continue
-        it = mapa_itens[doc_limpo]
-        if rodada == 1:
-            it.status_t1 = "NAO_EXECUTADO"
-            it.detalhe_t1 = msg
-        else:
-            it.status_t2 = "NAO_EXECUTADO"
-            it.detalhe_t2 = msg
-        it.status_final = "NAO_EXECUTADO"
-        it.data_hora = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-
-    qtd_validos = sum(1 for d in lista_cnpjs_pendentes if d.strip() in mapa_itens)
-    item_global_counter[0] += qtd_validos
-    if progress_callback:
-        progress_callback(item_global_counter[0], total_itens, texto_progresso)
+    _marcar_itens_grupo_status(
+        lista_cnpjs_pendentes=lista_cnpjs_pendentes,
+        mapa_itens=mapa_itens,
+        rodada=rodada,
+        status_code="NAO_EXECUTADO",
+        msg=msg,
+        item_global_counter=item_global_counter,
+        total_itens=total_itens,
+        texto_progresso=texto_progresso,
+        progress_callback=progress_callback,
+        cert_chave_mapa=cert_chave_mapa,
+    )
 
 
 def abrir_sessao_det_certificado(
     cert_alvo: str,
     nome_cert_exibicao: str,
     lista_cnpjs_pendentes: list[str],
-    mapa_itens: dict[str, ItemExecucao],
+    mapa_itens: dict,
     rodada: int,
     num_grupo: int,
     total_grupos: int,
@@ -2426,6 +3004,7 @@ def abrir_sessao_det_certificado(
     execucao_dt_str: str,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    cert_chave_mapa: str = "",
 ) -> tuple[bool, Optional[object], Optional[object], Optional[object], Optional[object]]:
     """
     Executa Fases 1 e 2 (abertura do Chrome, login Gov.br com certificado, retry de Captcha,
@@ -2504,18 +3083,24 @@ def abrir_sessao_det_certificado(
                 if not sucesso_cert:
                     logger.error(
                         f"[CERTIFICADOS] O certificado '{nome_cert_exibicao}' NÃO foi localizado ou não está instalado no Windows. "
-                        f"Todos os {len(lista_cnpjs_pendentes)} CNPJ(s) pendentes associados a este grupo foram ignorados."
+                        f"Todos os {len(lista_cnpjs_pendentes)} CNPJ(s) pendentes associados a este grupo foram marcados como CERTIFICADO_NAO_INSTALADO."
                     )
-                    _marcar_itens_pendentes_nao_executados(
+                    _marcar_itens_grupo_status(
                         lista_cnpjs_pendentes=lista_cnpjs_pendentes,
                         mapa_itens=mapa_itens,
                         rodada=rodada,
+                        status_code="CERTIFICADO_NAO_INSTALADO",
                         msg=f"Certificado '{nome_cert_exibicao}' não localizado no Windows",
                         item_global_counter=item_global_counter,
                         total_itens=total_itens,
-                        texto_progresso=f"Grupo {num_grupo}/{total_grupos} ignorado (Certificado não encontrado)",
+                        texto_progresso=f"Grupo {num_grupo}/{total_grupos} ignorado (Certificado não instalado)",
                         progress_callback=progress_callback,
+                        cert_chave_mapa=cert_chave_mapa,
                     )
+                    try:
+                        salvar_relatorio_execucao(base_dir, execucao_dt_str, list(mapa_itens.values()))
+                    except Exception:
+                        pass
                     fechar_navegador(browser, context, page)
                     return False, None, None, None, None
 
@@ -2537,6 +3122,7 @@ def abrir_sessao_det_certificado(
                     execucao_dt_str=execucao_dt_str,
                     pagina_2fa=page,
                     progress_callback=progress_callback,
+                    cert_chave_mapa=cert_chave_mapa,
                 )
                 fechar_navegador(browser, context, page)
                 return False, None, None, None, None
@@ -2583,7 +3169,7 @@ def abrir_sessao_det_certificado(
             else:
                 logger.error(f"[PORTAL GOV.BR INDISPONÍVEL] O portal não respondeu após {MAX_TENTATIVAS_PORTAL} tentativas com intervalo de 60s.")
                 pasta_cert.mkdir(parents=True, exist_ok=True)
-                caminho_print_erro_gov = pasta_cert / "00_erro_govbr_indisponivel.jpg"
+                caminho_print_erro_gov = garantir_caminho_seguro(pasta_cert / "00_erro_govbr_indisponivel.jpg")
                 try:
                     pyautogui.screenshot(str(caminho_print_erro_gov))
                     logger.info(f"[COMPROVANTE] Screenshot do erro no gov.br salvo em: {caminho_print_erro_gov.name}")
@@ -2599,6 +3185,7 @@ def abrir_sessao_det_certificado(
                     total_itens=total_itens,
                     texto_progresso=f"Grupo {num_grupo}/{total_grupos} falhou: Portal Gov.br indisponível",
                     progress_callback=progress_callback,
+                    cert_chave_mapa=cert_chave_mapa,
                 )
                 return False, None, None, None, None
 
@@ -2709,6 +3296,7 @@ def abrir_sessao_det_certificado(
                     execucao_dt_str=execucao_dt_str,
                     pagina_2fa=pagina_2fa,
                     progress_callback=progress_callback,
+                    cert_chave_mapa=cert_chave_mapa,
                 )
                 encerrar_sessao_det_navegador(
                     playwright_mgr, browser, context, page, nome_cert_exibicao, fazer_logout=False
@@ -2754,7 +3342,7 @@ def abrir_sessao_det_certificado(
         else:
             logger.error(f"[PORTAL DET/GOV.BR INDISPONÍVEL] O portal não respondeu após {MAX_TENTATIVAS_PORTAL} tentativas com intervalo de 60s: {motivo_falha_portal}.")
             pasta_cert.mkdir(parents=True, exist_ok=True)
-            caminho_print_erro_gov = pasta_cert / "00_erro_det_indisponivel.jpg"
+            caminho_print_erro_gov = garantir_caminho_seguro(pasta_cert / "00_erro_det_indisponivel.jpg")
             try:
                 pyautogui.screenshot(str(caminho_print_erro_gov))
                 logger.info(f"[COMPROVANTE] Screenshot do erro no DET salvo em: {caminho_print_erro_gov.name}")
@@ -2770,6 +3358,7 @@ def abrir_sessao_det_certificado(
                 total_itens=total_itens,
                 texto_progresso=f"Grupo {num_grupo}/{total_grupos} falhou: Portal DET/Gov.br indisponível",
                 progress_callback=progress_callback,
+                cert_chave_mapa=cert_chave_mapa,
             )
             return False, None, None, None, None
 
@@ -2782,7 +3371,7 @@ def abrir_sessao_det_certificado(
 def processar_sessao_certificado(
     cert_alvo: str,
     lista_cnpjs: list[str],
-    mapa_itens: dict[str, ItemExecucao],
+    mapa_itens: dict,
     rodada: int,
     num_grupo: int,
     total_grupos: int,
@@ -2794,25 +3383,93 @@ def processar_sessao_certificado(
     execucao_dt_str: str,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    certs_instalados: Optional[list[dict]] = None,
+    consulta_certs_ok: bool = False,
 ) -> bool:
     """
     Executa a sessão completa para um grupo de certificado (Fases 1 a 4):
+    - Pré-validação no repositório de certificados do Windows (sem abrir Chrome se ausente/expirado).
     - Login no Gov.br com retry contra Captcha e Fallback com espera de 60s em caso de portal fora do ar.
     - Conexão Playwright via CDP.
     - Reautenticação automática caso a sessão expire inesperadamente.
     - Processamento de cada CNPJ com retry imediato em caso de erro temporário.
-    - Atualização do histórico em mapa_itens (rodada 1 ou rodada 2).
+    - Circuit breaker contando apenas falhas técnicas reais (STATUS_FALHA_TECNICA).
     - Logout e fechamento limpo do navegador.
     """
+    cert_chave_mapa = cert_alvo
+    cert_alvo_resolvido = cert_alvo
     nome_cert_exibicao = cert_alvo if cert_alvo else "Padrão"
-    pasta_cert = screenshots_dir / sanitizar_nome_pasta(cert_alvo)
-    pasta_cert.mkdir(parents=True, exist_ok=True)
+
     logger.info("=" * 60)
     logger.info(
         f"[GRUPO {num_grupo}/{total_grupos}] [RODADA {rodada}] "
         f"Certificado: '{nome_cert_exibicao}' ({len(lista_cnpjs)} CNPJ(s))"
     )
     logger.info("=" * 60)
+
+    # Pré-validação contra certificados instalados no Windows antes de abrir o Chrome
+    if consulta_certs_ok and cert_alvo.strip():
+        status_cert, cert_info = resolver_certificado_windows(cert_alvo, certs_instalados or [])
+        if status_cert == "NAO_INSTALADO":
+            logger.error(
+                f"[CERTIFICADOS] Certificado '{nome_cert_exibicao}' NÃO está instalado em Cert:\\CurrentUser\\My. "
+                f"Pulando {len(lista_cnpjs)} CNPJ(s) sem abrir o navegador."
+            )
+            _marcar_itens_grupo_status(
+                lista_cnpjs_pendentes=lista_cnpjs,
+                mapa_itens=mapa_itens,
+                rodada=rodada,
+                status_code="CERTIFICADO_NAO_INSTALADO",
+                msg=f"Certificado '{nome_cert_exibicao}' não instalado no Windows",
+                item_global_counter=item_global_counter,
+                total_itens=total_itens,
+                texto_progresso=f"Grupo {num_grupo}/{total_grupos} pulado: Certificado não instalado",
+                progress_callback=progress_callback,
+                cert_chave_mapa=cert_chave_mapa,
+            )
+            try:
+                salvar_relatorio_execucao(base_dir, execucao_dt_str, list(mapa_itens.values()))
+            except Exception:
+                pass
+            return False
+
+        if status_cert == "EXPIRADO" and cert_info:
+            validade_str = cert_info.get("validade") or "data desconhecida"
+            logger.error(
+                f"[CERTIFICADOS] Certificado '{nome_cert_exibicao}' está EXPIRADO (validade: {validade_str}). "
+                f"Pulando {len(lista_cnpjs)} CNPJ(s) sem abrir o navegador."
+            )
+            _marcar_itens_grupo_status(
+                lista_cnpjs_pendentes=lista_cnpjs,
+                mapa_itens=mapa_itens,
+                rodada=rodada,
+                status_code="CERTIFICADO_EXPIRADO",
+                msg=f"Certificado '{nome_cert_exibicao}' expirado em {validade_str}",
+                item_global_counter=item_global_counter,
+                total_itens=total_itens,
+                texto_progresso=f"Grupo {num_grupo}/{total_grupos} pulado: Certificado expirado",
+                progress_callback=progress_callback,
+                cert_chave_mapa=cert_chave_mapa,
+            )
+            try:
+                salvar_relatorio_execucao(base_dir, execucao_dt_str, list(mapa_itens.values()))
+            except Exception:
+                pass
+            return False
+
+        if status_cert == "VALIDO" and cert_info:
+            nome_completo_win = str(cert_info.get("nome_completo") or "").strip()
+            if nome_completo_win:
+                if nome_completo_win != cert_alvo:
+                    logger.info(
+                        f"[CERTIFICADOS] Certificado da planilha '{cert_alvo}' resolvido para '{nome_completo_win}' no Windows."
+                    )
+                cert_alvo_resolvido = nome_completo_win
+                nome_cert_exibicao = nome_completo_win
+                lista_cnpjs = priorizar_proprio_certificado_no_grupo(lista_cnpjs, cert_alvo_resolvido)
+
+    pasta_cert = screenshots_dir / montar_nome_pasta_com_cnpj(cert_alvo_resolvido or "Certificado_Padrao")
+    pasta_cert.mkdir(parents=True, exist_ok=True)
 
     playwright_mgr = None
     browser = None
@@ -2821,7 +3478,7 @@ def processar_sessao_certificado(
 
     def _abrir_sessao(pendentes: list[str]):
         return abrir_sessao_det_certificado(
-            cert_alvo=cert_alvo,
+            cert_alvo=cert_alvo_resolvido,
             nome_cert_exibicao=nome_cert_exibicao,
             lista_cnpjs_pendentes=pendentes,
             mapa_itens=mapa_itens,
@@ -2835,6 +3492,7 @@ def processar_sessao_certificado(
             execucao_dt_str=execucao_dt_str,
             progress_callback=progress_callback,
             stop_event=stop_event,
+            cert_chave_mapa=cert_chave_mapa,
         )
 
     try:
@@ -2859,7 +3517,7 @@ def processar_sessao_certificado(
 
             if falhas_seguidas >= 3:
                 logger.error(
-                    f"[GRUPO] 3 falhas seguidas no grupo '{nome_cert_exibicao}'. Interrompendo itens restantes deste certificado."
+                    f"[GRUPO] 3 falhas técnicas seguidas no grupo '{nome_cert_exibicao}'. Interrompendo itens restantes deste certificado."
                 )
                 break
 
@@ -2867,7 +3525,9 @@ def processar_sessao_certificado(
             if not item_id:
                 continue
 
-            it = mapa_itens[item_id]
+            it = _obter_item_mapa(mapa_itens, cert_chave_mapa, item_id)
+            if it is None:
+                continue
             idx_atual = item_global_counter[0] + 1
 
             if progress_callback:
@@ -2877,7 +3537,7 @@ def processar_sessao_certificado(
                     f"R{rodada}: Processando {idx_atual}/{total_itens} ({item_id}) [Cert: {nome_cert_exibicao[:20]}]",
                 )
 
-            eh_proprio = eh_cnpj_do_certificado(item_id, cert_alvo)
+            eh_proprio = eh_cnpj_do_certificado(item_id, cert_alvo_resolvido)
 
             # Executa com retry imediato em caso de erro temporário
             sucesso, status_code, detalhe = processar_item_det_com_retry(
@@ -2951,8 +3611,13 @@ def processar_sessao_certificado(
 
             if sucesso:
                 falhas_seguidas = 0
-            else:
+            elif status_code in STATUS_FALHA_TECNICA:
                 falhas_seguidas += 1
+            else:
+                logger.info(
+                    f"[{item_id}] [FLUXO] Status de negócio '{status_code}' registrado; "
+                    "seguindo para o próximo item sem contabilizar falha técnica."
+                )
 
             if progress_callback:
                 progress_callback(
@@ -3108,27 +3773,50 @@ def executar_robo_hibrido(
         )
         return False
 
-    # Inicializa o mapa de rastreamento de cada CNPJ para o relatório de execução
-    mapa_itens: dict[str, ItemExecucao] = {
-        doc: ItemExecucao(doc, cert, nome)
-        for doc, cert, nome in dados_filtrados
-    }
+    # Inicializa o mapa de rastreamento com chave composta (certificado, cnpj),
+    # deduplicando apenas linhas idênticas (mesmo certificado + mesmo CNPJ) com aviso explícito
+    mapa_itens: dict[tuple[str, str], ItemExecucao] = {}
+    grupos_certificados: dict[str, list[str]] = defaultdict(list)
+    duplicados_ignorados: list[str] = []
 
-    # Agrupamento por certificado de todos os CNPJs da planilha (sem validação de formato prévia)
-    grupos_certificados = defaultdict(list)
     for doc, cert, nome in dados_filtrados:
+        doc_limpo = doc.strip()
         cert_chave = cert.strip()
-        grupos_certificados[cert_chave].append(doc)
+        chave = (cert_chave, doc_limpo)
+        if chave in mapa_itens:
+            duplicados_ignorados.append(f"{doc_limpo} (Cert: {cert_chave or 'Padrão'})")
+            continue
+        mapa_itens[chave] = ItemExecucao(doc_limpo, cert_chave, nome)
+        grupos_certificados[cert_chave].append(doc_limpo)
+
+    if duplicados_ignorados:
+        amostra = ", ".join(duplicados_ignorados[:10])
+        sufixo_extra = f" ... (+{len(duplicados_ignorados) - 10})" if len(duplicados_ignorados) > 10 else ""
+        logger.warning(
+            f"[PLANILHA] {len(duplicados_ignorados)} linha(s) duplicada(s) (mesmo CNPJ e mesmo certificado) ignorada(s): {amostra}{sufixo_extra}"
+        )
+
     for cert_chave in grupos_certificados:
         grupos_certificados[cert_chave] = priorizar_proprio_certificado_no_grupo(
             grupos_certificados[cert_chave], cert_chave
         )
 
-    total_itens = len(dados_filtrados)
+    # Consulta uma única vez os certificados instalados no Windows para pré-validação dos grupos
+    consulta_certs_ok, certs_instalados = consultar_certificados_instalados_windows()
+    if consulta_certs_ok:
+        logger.info(
+            f"[CERTIFICADOS] Pré-validação ativa: {len(certs_instalados)} certificado(s) localizado(s) em Cert:\\CurrentUser\\My."
+        )
+    else:
+        logger.warning(
+            "[CERTIFICADOS] Não foi possível consultar previamente o repositório do Windows; a validação ocorrerá no popup do navegador."
+        )
+
+    total_itens = len(mapa_itens)
     total_grupos = len(grupos_certificados)
 
     logger.info(
-        f"[PLANILHA] Planilha carregada com sucesso. Total de CNPJs: {total_itens} "
+        f"[PLANILHA] Planilha carregada com sucesso. Total de CNPJs únicos a processar: {total_itens} "
         f"distribuídos em {total_grupos} grupo(s) de certificado."
     )
     if progress_callback:
@@ -3163,10 +3851,12 @@ def executar_robo_hibrido(
                 execucao_dt_str=execucao_dt_str,
                 progress_callback=progress_callback,
                 stop_event=stop_event,
+                certs_instalados=certs_instalados,
+                consulta_certs_ok=consulta_certs_ok,
             )
 
         # ==================================================================
-        # RODADA 2: Reprocessamento Automático de CNPJs Pendentes
+        # RODADA 2: Reprocessamento Automático de CNPJs Pendentes (somente falhas técnicas)
         # ==================================================================
         itens_pendentes = [it for it in mapa_itens.values() if it.status_final in ("FALHA_SISTEMA", "NAO_EXECUTADO")]
         if itens_pendentes and not (stop_event and stop_event.is_set()):
@@ -3205,6 +3895,8 @@ def executar_robo_hibrido(
                     execucao_dt_str=execucao_dt_str,
                     progress_callback=progress_callback,
                     stop_event=stop_event,
+                    certs_instalados=certs_instalados,
+                    consulta_certs_ok=consulta_certs_ok,
                 )
 
     finally:
@@ -3215,18 +3907,20 @@ def executar_robo_hibrido(
         salvar_planilha_pendentes(base_dir, list(mapa_itens.values()))
 
     itens_sucesso = sum(1 for it in mapa_itens.values() if it.status_final == "SUCESSO")
+    itens_negocio = sum(1 for it in mapa_itens.values() if it.status_final in STATUS_NEGOCIO_NAO_TECNICO)
     itens_2fa = sum(1 for it in mapa_itens.values() if it.status_final == "EXIGE_2FA")
-    itens_falha = total_itens - itens_sucesso
-    if itens_falha == 0:
+    itens_falha_tecnica = sum(1 for it in mapa_itens.values() if it.status_final in ("FALHA_SISTEMA", "NAO_EXECUTADO"))
+    if itens_falha_tecnica == 0 and itens_2fa == 0 and itens_negocio == 0:
         logger.info(f"[RESUMO] Automação finalizada com sucesso total: {itens_sucesso}/{total_itens} CNPJ(s) processados com êxito.")
         return True
     else:
         logger.warning(
-            f"[RESUMO] Automação finalizada com pendências: {itens_sucesso} sucesso(s), "
+            f"[RESUMO] Automação finalizada: {itens_sucesso} sucesso(s), "
+            f"{itens_negocio} validação(ões) de negócio (sem procuração/CNPJ inválido/certificado ausente ou expirado), "
             f"{itens_2fa} bloqueado(s) por 2FA, "
-            f"{itens_falha} pendência(s)/falha(s) de {total_itens} CNPJ(s)."
+            f"{itens_falha_tecnica} falha(s) técnica(s)/pendente(s) de {total_itens} CNPJ(s)."
         )
-        return False
+        return itens_falha_tecnica == 0 and itens_2fa == 0
 
 
 

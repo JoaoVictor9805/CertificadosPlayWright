@@ -18,10 +18,11 @@ from openpyxl.utils import get_column_letter
 logger = logging.getLogger("RoboSocietario")
 
 
-def obter_certificados_instalados_windows() -> List[Dict[str, Any]]:
+def consultar_certificados_instalados_windows() -> tuple[bool, List[Dict[str, Any]]]:
     """
     Consulta o repositório de certificados pessoais do Windows (CurrentUser\\My)
-    utilizando PowerShell e retorna lista de certificados formatados.
+    utilizando PowerShell e retorna (sucesso_consulta, lista_certificados).
+    Diferencia repositório vazio (sucesso_consulta=True, []) de falha no PowerShell (False, []).
     """
     ps_cmd = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -44,17 +45,20 @@ def obter_certificados_instalados_windows() -> List[Dict[str, Any]]:
         )
     except Exception as e:
         logger.warning(f"[CERTIFICADOS] Erro ao consultar certificados via PowerShell: {e}")
-        return []
+        return False, []
 
-    if res.returncode != 0 or not res.stdout.strip():
-        logger.warning(f"[CERTIFICADOS] PowerShell retornou código {res.returncode} ou saída vazia.")
-        return []
+    if res.returncode != 0:
+        logger.warning(f"[CERTIFICADOS] PowerShell retornou código {res.returncode}.")
+        return False, []
+
+    if not res.stdout.strip():
+        return True, []
 
     try:
         data = json.loads(res.stdout)
     except Exception as e:
         logger.warning(f"[CERTIFICADOS] Falha ao decodificar JSON dos certificados: {e}")
-        return []
+        return False, []
 
     if isinstance(data, dict):
         data = [data]
@@ -90,6 +94,15 @@ def obter_certificados_instalados_windows() -> List[Dict[str, Any]]:
             }
         )
 
+    return True, certificados
+
+
+def obter_certificados_instalados_windows() -> List[Dict[str, Any]]:
+    """
+    Consulta o repositório de certificados pessoais do Windows (CurrentUser\\My)
+    utilizando PowerShell e retorna lista de certificados formatados.
+    """
+    _, certificados = consultar_certificados_instalados_windows()
     return certificados
 
 

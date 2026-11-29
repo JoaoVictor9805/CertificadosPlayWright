@@ -225,6 +225,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <strong class="note-title">💡 Antes de clicar:</strong> Certifique-se de que a planilha <em>CNPJs.xlsx</em> esteja fechada no Excel para que o assistente consiga gravar os certificados sem bloqueio do Windows.
 </div>
 
+<div class="inline-note">
+    <strong class="note-title">💡 Caso o script não inicie automaticamente:</strong> Se ao abrir permanecer apenas uma tela preta vazia, basta clicar dentro da janela e pressionar <strong>ENTER</strong> — ou fechar a janela e abrir novamente o arquivo <strong>Atualizar_Certificados.bat</strong> (script de atualização de certificados).
+</div>
+
 <h3>Passo 3: Configuração da Planilha de Consultas (PlanilhasBase/CNPJs.xlsx)</h3>
 <p>A planilha <strong>CNPJs.xlsx</strong> (dentro da pasta <strong>PlanilhasBase</strong>) é a <strong>planilha de configurações do Robô Societário</strong>. Tudo o que você configurar aqui fica salvo para as próximas execuções — ou seja, <strong>todo esse preenchimento é feito somente antes da primeira vez que você rodar o robô</strong>, sendo necessário editar novamente apenas quando quiser incluir, alterar ou remover alguma empresa.</p>
 

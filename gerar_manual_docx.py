@@ -401,6 +401,17 @@ def gerar_docx(caminho_saida: Path):
             (" esteja fechada no Excel para que o assistente consiga gravar os certificados sem bloqueio do Windows.", False),
         ],
     )
+    _add_inline_note(
+        doc,
+        "💡 Caso o script não inicie automaticamente:",
+        [
+            ("Se ao abrir permanecer apenas uma tela preta vazia, basta clicar dentro da janela e pressionar ", False),
+            ("ENTER", True),
+            (" — ou fechar a janela e abrir novamente o arquivo ", False),
+            ("Atualizar_Certificados.bat", True),
+            (" (script de atualização de certificados).", False),
+        ],
+    )
 
     # ==========================================================================
     # PASSO 3 (Configuração da Planilha com as 3 colunas)
