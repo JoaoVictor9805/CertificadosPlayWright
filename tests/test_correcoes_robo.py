@@ -236,6 +236,131 @@ class TestModalTrocarPerfilClassificacao(unittest.TestCase):
         )
 
 
+class TestEstabilidadeLoadingERetry(unittest.TestCase):
+    def test_timeout_loading_padrao_sessenta_segundos(self):
+        self.assertEqual(robo.TIMEOUT_LOADING_DET_S, 60.0)
+
+    def test_loading_det_ativo_ignora_host_vazio_sem_modal(self):
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.evaluate.return_value = False
+        self.assertFalse(robo._loading_det_ativo(page))
+        js_expr = page.evaluate.call_args[0][0]
+        self.assertIn("app-loading .modal", js_expr)
+        self.assertIn("elementFromPoint", js_expr)
+        self.assertNotIn("'app-loading .modal, app-loading, .br-loading'", js_expr)
+
+    def test_aguardar_loading_det_retorna_imediato_sem_sleep_quando_sem_loading(self):
+        page = MagicMock()
+        page.is_closed.return_value = False
+        with patch.object(robo, "_loading_det_ativo", return_value=False), patch.object(
+            robo.time, "sleep"
+        ) as mock_sleep:
+            ok = robo._aguardar_loading_det(page, "03509766000194", "teste", timeout_s=60.0)
+        self.assertTrue(ok)
+        mock_sleep.assert_not_called()
+
+    def test_clicar_botao_certificado_nao_rola_quando_ja_no_det(self):
+        with patch.object(
+            robo, "_janela_chrome_ja_no_det", return_value=True
+        ), patch.object(
+            robo, "rolar_pagina_para_baixo_total"
+        ) as mock_scroll, patch.object(robo.time, "sleep"):
+            res = robo.clicar_botao_certificado_garantido(timeout_segundos=5)
+        self.assertEqual(res, "JA_NO_DET")
+        mock_scroll.assert_not_called()
+
+    def test_ler_mensagem_erro_modal_via_js_rapido(self):
+        page = MagicMock()
+        page.evaluate.return_value = {
+            "usado": True,
+            "textos": [
+                "Mensagem de Erro Não existe procuração entre X e Y para o Domicílio Eletrônico Trabalhista Fechar"
+            ],
+        }
+        cod, msg = robo._ler_mensagem_erro_modal_trocar_perfil(page)
+        self.assertEqual(cod, "SEM_PROCURACAO")
+        self.assertEqual(
+            msg,
+            "Não existe procuração entre X e Y para o Domicílio Eletrônico Trabalhista",
+        )
+        page.locator.assert_not_called()
+
+    def test_aguardar_loading_det_espera_limpar_sem_rolar_tela(self):
+        page = MagicMock()
+        page.is_closed.return_value = False
+        # Simula 2 ciclos com loading ativo e depois loading desaparece
+        with patch.object(
+            robo, "_loading_det_ativo", side_effect=[True, True, False, False]
+        ), patch.object(
+            robo, "sessao_det_expirada", return_value=False
+        ), patch.object(robo.time, "sleep"):
+            ok = robo._aguardar_loading_det(page, "03509766000194", "teste", timeout_s=60.0)
+        self.assertTrue(ok)
+        page.mouse.assert_not_called()
+
+    def test_clicar_elemento_estavel_nao_rola_se_ja_visivel_e_rola_se_fora_da_tela(self):
+        page = MagicMock()
+        locator_visivel = MagicMock()
+        locator_visivel.evaluate.return_value = False  # Já está na viewport
+
+        with patch.object(robo, "_aguardar_loading_det", return_value=True):
+            robo._clicar_elemento_estavel(page, locator_visivel, "123", "CAIXA POSTAL")
+
+        # Só deve chamar evaluate uma vez (checagem da viewport), sem scrollIntoView
+        self.assertEqual(locator_visivel.evaluate.call_count, 1)
+        locator_visivel.click.assert_called_once()
+
+        locator_fora = MagicMock()
+        locator_fora.evaluate.side_effect = [True, None]  # Fora da viewport -> chama scrollIntoView
+        with patch.object(robo, "_aguardar_loading_det", return_value=True), patch.object(robo.time, "sleep"):
+            robo._clicar_elemento_estavel(page, locator_fora, "123", "CAIXA POSTAL")
+        self.assertEqual(locator_fora.evaluate.call_count, 2)
+        self.assertIn("scrollIntoView", locator_fora.evaluate.call_args_list[1][0][0])
+
+    def test_clicar_elemento_estavel_retenta_se_app_loading_interceptar(self):
+        page = MagicMock()
+        locator = MagicMock()
+        locator.evaluate.return_value = False
+        locator.click.side_effect = [
+            Exception("<div class='modal'> from <app-loading> subtree intercepts pointer events"),
+            None,
+        ]
+        with patch.object(robo, "_aguardar_loading_det", return_value=True):
+            robo._clicar_elemento_estavel(page, locator, "123", "CAIXA POSTAL")
+        self.assertEqual(locator.click.call_count, 2)
+
+    def test_retry_recarrega_pagina_e_repete_uma_vez(self):
+        page = MagicMock()
+        page.url = "https://det.sit.trabalho.gov.br/servicos"
+        with patch.object(
+            robo,
+            "processar_item_det",
+            side_effect=[
+                (False, "FALHA_SISTEMA", "Timeout loading"),
+                (True, "SUCESSO", "4 arquivo(s) guardado(s)"),
+            ],
+        ) as mock_proc, patch.object(
+            robo, "_aguardar_loading_det", return_value=True
+        ), patch.object(
+            robo, "rolar_pagina_para_o_topo"
+        ), patch.object(robo.time, "sleep"):
+            ok, status, detalhe = robo.processar_item_det_com_retry(
+                page=page,
+                item_id="17337817000152",
+                idx_item=1,
+                total_itens=1,
+                screenshots_dir=Path("."),
+                hoje_date=date(2026, 11, 30),
+                perfil_ref=[0],
+            )
+        self.assertTrue(ok)
+        self.assertEqual(status, "SUCESSO")
+        self.assertIn("recarregar página", detalhe)
+        page.reload.assert_called_once()
+        self.assertEqual(mock_proc.call_count, 2)
+
+
 class TestCircuitBreakerEPreValidacao(unittest.TestCase):
     def _executar_sessao_simulada(self, cnpjs, resultados_por_cnpj, certs=None, consulta_ok=False):
         cert_chave = "FALAVINHA NEXT ASSESSORIA EMPRESARIAL LTDA:20791304000121"
@@ -371,6 +496,211 @@ class TestDeduplicacaoEChaveComposta(unittest.TestCase):
             self.assertEqual(certs_no_rel, ["CERT A:11111111000111", "CERT B:22222222000122"])
             self.assertEqual(status_no_rel, ["CERTIFICADO_NAO_INSTALADO", "CERTIFICADO_NAO_INSTALADO"])
             wb_rel.close()
+
+
+class TestPrimeiroAcessoEPrintUnico(unittest.TestCase):
+    def test_detectar_primeiro_acesso_cadastro_por_url_e_banner(self):
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://det.sit.trabalho.gov.br/cadastro"
+        page.evaluate.return_value = {
+            "body": "Dados Cadastrais\nAo acessar o sistema pela primeira vez, é necessário cadastrar a frase de segurança e, pelo menos, um e-mail para prosseguir.",
+            "alertas": [
+                "Ao acessar o sistema pela primeira vez, é necessário cadastrar a frase de segurança e, pelo menos, um e-mail para prosseguir."
+            ],
+        }
+        detectado, msg = robo._detectar_primeiro_acesso_cadastro(page)
+        self.assertTrue(detectado)
+        self.assertIn("frase de segurança", msg)
+
+        page_normal = MagicMock()
+        page_normal.is_closed.return_value = False
+        page_normal.url = "https://det.sit.trabalho.gov.br/servicos"
+        page_normal.evaluate.return_value = {
+            "body": "DET - Domicílio Eletrônico Trabalhista\nCAIXA POSTAL\nNOTIFICAÇÕES",
+            "alertas": [],
+        }
+        detectado_normal, msg_normal = robo._detectar_primeiro_acesso_cadastro(page_normal)
+        self.assertFalse(detectado_normal)
+        self.assertEqual(msg_normal, "")
+
+    def test_processar_item_primeiro_acesso_salva_print_unico_sem_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            screenshots_dir = Path(tmp)
+            pasta_item = screenshots_dir / robo.montar_nome_pasta_com_cnpj("JR PECAS LTDA", "62505241000140")
+            pasta_item.mkdir(parents=True, exist_ok=True)
+            # Garante que print residual de erro anterior seja removido
+            (pasta_item / "erro_Abrindo a Caixa Postal.jpg").write_bytes(b"old")
+
+            page = MagicMock()
+            page.is_closed.return_value = False
+            page.url = "https://det.sit.trabalho.gov.br/servicos"
+
+            card_cp = MagicMock()
+            card_cp.is_visible.return_value = False
+            locator_map = {
+                ".cardListItem:has(span.title:has-text('CAIXA POSTAL'))": card_cp,
+            }
+            btn_loc = MagicMock()
+            modal_loc = MagicMock()
+            modal_loc.locator.return_value.first = btn_loc
+
+            def fake_locator(sel):
+                if sel in locator_map:
+                    return locator_map[sel]
+                m = MagicMock()
+                m.first = m
+                return m
+
+            page.locator.side_effect = fake_locator
+
+            def fake_screenshot(path, type="jpeg"):
+                Path(path).write_bytes(b"fakejpeg")
+
+            page.screenshot.side_effect = fake_screenshot
+
+            detect_calls = [0]
+
+            def fake_detectar(p):
+                detect_calls[0] += 1
+                if detect_calls[0] >= 2:
+                    return True, robo.MSG_PADRAO_PRIMEIRO_ACESSO
+                return False, ""
+
+            perfil_ref = [0]
+            with patch.object(robo, "sessao_det_expirada", return_value=False), patch.object(
+                robo, "_aguardar_loading_det", return_value=True
+            ), patch.object(
+                robo, "rolar_pagina_para_o_topo"
+            ), patch.object(
+                robo, "_limpar_tooltips_e_cursor"
+            ), patch.object(
+                robo, "_clicar_elemento_estavel"
+            ), patch.object(
+                robo, "_selecionar_opcao_dropdown_perfil", return_value=True
+            ), patch.object(
+                robo, "_preencher_campo_empregador_modal"
+            ), patch.object(
+                robo, "_obter_container_modal_trocar_perfil", return_value=modal_loc
+            ), patch.object(
+                robo, "_aguardar_resultado_trocar_perfil", return_value=("SUCESSO", "")
+            ), patch.object(
+                robo, "_detectar_primeiro_acesso_cadastro", side_effect=fake_detectar
+            ), patch.object(robo.time, "sleep"):
+                ok, status, detalhe = robo.processar_item_det_com_retry(
+                    page=page,
+                    item_id="62505241000140",
+                    idx_item=1,
+                    total_itens=2,
+                    screenshots_dir=screenshots_dir,
+                    hoje_date=date(2026, 11, 30),
+                    perfil_ref=perfil_ref,
+                    nome_empresa="JR PECAS LTDA",
+                )
+
+            self.assertFalse(ok)
+            self.assertEqual(status, "PRIMEIRO_ACESSO_CADASTRO")
+            self.assertIn("frase de segurança", detalhe)
+            # Não deve chamar page.goto (retry) porque PRIMEIRO_ACESSO_CADASTRO não repete
+            page.goto.assert_not_called()
+            arquivos = sorted(p.name for p in pasta_item.iterdir() if p.is_file())
+            self.assertEqual(arquivos, ["62505241000140_primeiro_acesso.jpg"])
+
+    def test_falha_sistema_com_retry_mantem_no_maximo_um_print_erro(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            screenshots_dir = Path(tmp)
+            pasta_item = screenshots_dir / robo.montar_nome_pasta_com_cnpj("EMPRESA TESTE LTDA", "17337817000152")
+            pasta_item.mkdir(parents=True, exist_ok=True)
+            # Simula print residual com nome antigo de etapa diferente
+            (pasta_item / "erro_Abrindo a Caixa Postal.jpg").write_bytes(b"old")
+
+            page = MagicMock()
+            page.is_closed.return_value = False
+            page.url = "https://det.sit.trabalho.gov.br/servicos"
+            page.locator.return_value.wait_for.side_effect = TimeoutError("Timeout 60000ms")
+
+            def fake_screenshot(path, type="jpeg"):
+                Path(path).write_bytes(b"newerr")
+
+            page.screenshot.side_effect = fake_screenshot
+
+            with patch.object(robo, "sessao_det_expirada", return_value=False), patch.object(
+                robo, "_aguardar_loading_det", return_value=True
+            ), patch.object(
+                robo, "_detectar_primeiro_acesso_cadastro", return_value=(False, "")
+            ), patch.object(
+                robo, "_limpar_tooltips_e_cursor"
+            ), patch.object(
+                robo, "rolar_pagina_para_o_topo"
+            ), patch.object(robo.time, "sleep"):
+                ok, status, _ = robo.processar_item_det_com_retry(
+                    page=page,
+                    item_id="17337817000152",
+                    idx_item=1,
+                    total_itens=1,
+                    screenshots_dir=screenshots_dir,
+                    hoje_date=date(2026, 11, 30),
+                    perfil_ref=[0],
+                    nome_empresa="EMPRESA TESTE LTDA",
+                )
+
+            self.assertFalse(ok)
+            self.assertEqual(status, "FALHA_SISTEMA")
+            arquivos = sorted(p.name for p in pasta_item.iterdir() if p.is_file())
+            self.assertEqual(arquivos, ["erro_execucao.jpg"])
+
+    def test_sessao_pula_primeiro_acesso_e_reinicia_sessao_para_proximo_cnpj(self):
+        cert = "FALAVINHA NEXT:20791304000121"
+        cnpjs = ["62505241000140", "37873105000165"]
+        mapa = {
+            (cert, "62505241000140"): robo.ItemExecucao("62505241000140", cert, "JR PECAS"),
+            (cert, "37873105000165"): robo.ItemExecucao("37873105000165", cert, "PROXIMA EMPRESA"),
+        }
+
+        abrir_calls = []
+
+        def fake_abrir(**kwargs):
+            abrir_calls.append(list(kwargs.get("lista_cnpjs_pendentes") or []))
+            return True, MagicMock(), MagicMock(), MagicMock(), MagicMock()
+
+        def fake_proc(**kwargs):
+            item_id = kwargs["item_id"]
+            if item_id == "62505241000140":
+                kwargs["perfil_ref"][0] = 1
+                return False, "PRIMEIRO_ACESSO_CADASTRO", robo.MSG_PADRAO_PRIMEIRO_ACESSO
+            return True, "SUCESSO", "4 arquivo(s) guardado(s)"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with patch.object(robo, "abrir_sessao_det_certificado", side_effect=fake_abrir), patch.object(
+                robo, "processar_item_det_com_retry", side_effect=fake_proc
+            ), patch.object(robo, "encerrar_sessao_det_navegador") as mock_encerrar, patch.object(
+                robo, "salvar_relatorio_execucao", return_value=base / "Rel.xlsx"
+            ), patch.object(robo.time, "sleep"):
+                ok = robo.processar_sessao_certificado(
+                    cert_alvo=cert,
+                    lista_cnpjs=cnpjs,
+                    mapa_itens=mapa,
+                    rodada=1,
+                    num_grupo=1,
+                    total_grupos=1,
+                    total_itens=2,
+                    item_global_counter=[0],
+                    screenshots_dir=base,
+                    hoje_date=date(2026, 11, 30),
+                    base_dir=base,
+                    execucao_dt_str="2026-11-30_13-50-00",
+                    consulta_certs_ok=False,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(len(abrir_calls), 2)
+            self.assertEqual(abrir_calls[1], ["37873105000165"])
+            self.assertGreaterEqual(mock_encerrar.call_count, 2)
+            self.assertEqual(mapa[(cert, "62505241000140")].status_final, "PRIMEIRO_ACESSO_CADASTRO")
+            self.assertEqual(mapa[(cert, "37873105000165")].status_final, "SUCESSO")
+            pendentes = robo.salvar_planilha_pendentes(base, list(mapa.values()))
+            self.assertIsNone(pendentes)
 
 
 if __name__ == "__main__":

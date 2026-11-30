@@ -44,12 +44,16 @@ URL_SERVICOS = "https://det.sit.trabalho.gov.br/servicos"
 # Limite seguro de caminho absoluto no Windows (abaixo do MAX_PATH de 260 caracteres)
 MAX_PATH_SEGURO = 245
 
+# Tempo máximo de espera (em segundos) para estabilização/loading do portal DET
+TIMEOUT_LOADING_DET_S = 60.0
+
 # Classificação explícita de status: somente falhas técnicas alimentam o circuit breaker
 STATUS_FALHA_TECNICA = {"FALHA_SISTEMA", "SESSAO_EXPIRADA"}
 STATUS_NEGOCIO_NAO_TECNICO = {
     "SEM_PROCURACAO",
     "CNPJ_RECUSADO_DET",
     "CNPJ_IGUAL_USUARIO_LOGADO",
+    "PRIMEIRO_ACESSO_CADASTRO",
     "CERTIFICADO_NAO_INSTALADO",
     "CERTIFICADO_EXPIRADO",
 }
@@ -794,16 +798,48 @@ def rolar_pagina_para_baixo_total():
         logger.warning(f"[FASE 1 - SO] Erro ao rolar a página para baixo: {e}")
 
 
-def clicar_botao_certificado_garantido(timeout_segundos: int = 30) -> bool:
+def _janela_chrome_ja_no_det() -> bool:
+    """
+    Verifica via UIA se a janela do Chrome já está no portal DET
+    (ex.: redirecionamento automático por cookie/sessão após clicar em 'Entrar com gov.br'),
+    evitando que a FASE 1 role a tela do DET procurando o botão do gov.br.
+    """
+    try:
+        desktop = Desktop(backend="uia")
+        for win in desktop.windows():
+            titulo = (win.window_text() or "").lower()
+            if not titulo or any(ignorar in titulo for ignorar in [
+                "antigravity", "visual studio code", "vscode", "microsoft edge", "msedge",
+                "agendador de tarefas", "task scheduler"
+            ]):
+                continue
+            cls = win.class_name()
+            if cls == "Chrome_WidgetWin_1" and (
+                "domicílio eletrônico" in titulo
+                or "domicilio eletronico" in titulo
+                or "det.sit.trabalho" in titulo
+            ) and "gov.br" not in titulo and "acesse sua conta" not in titulo:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def clicar_botao_certificado_garantido(timeout_segundos: int = 30):
     """
     Aguarda e clica em 'Seu certificado digital' na tela do sso.acesso.gov.br.
     Necessariamente desce a tela toda antes de localizar e clicar na imagem do print.
+    Se o navegador já tiver sido redirecionado ao DET, retorna 'JA_NO_DET' sem rolar a página.
     Se detectar captcha, levanta CaptchaDetectadoException imediatamente.
     """
     logger.info(f"[FASE 1 - SO] Preparando tela para 'Seu certificado digital' (timeout={timeout_segundos}s)...")
 
     # Aguarda renderização inicial da página do gov.br
     time.sleep(1.5)
+
+    if _janela_chrome_ja_no_det():
+        logger.info("[FASE 1 - SO] Navegador já redirecionado para o portal DET; pulando seleção na tela do gov.br.")
+        return "JA_NO_DET"
 
     # Scroll obrigatório para descer a tela completamente ANTES de procurar o botão
     rolar_pagina_para_baixo_total()
@@ -813,6 +849,16 @@ def clicar_botao_certificado_garantido(timeout_segundos: int = 30) -> bool:
 
     while time.time() < fim:
         tentativa += 1
+
+        if _janela_chrome_ja_no_det():
+            logger.info("[FASE 1 - SO] Navegador já redirecionado para o portal DET; encerrando busca no gov.br.")
+            return "JA_NO_DET"
+
+        if detectar_presenca_captcha():
+            raise CaptchaDetectadoException("hCaptcha detectado na tela do gov.br antes de selecionar certificado.")
+
+        if detectar_presenca_2fa_uia():
+            raise VerificacaoDuasEtapasException("Tela de Verificação em duas etapas (2FA) detectada na tela do gov.br.")
 
         pos = localizar_imagem(IMG_CERT, confidence=0.75)
         if pos:
@@ -826,6 +872,9 @@ def clicar_botao_certificado_garantido(timeout_segundos: int = 30) -> bool:
 
         # Troca a verificação anterior: reforça o scroll para descer tudo caso a página ainda não tenha atingido o rodapé
         if tentativa % 5 == 0:
+            if _janela_chrome_ja_no_det():
+                logger.info("[FASE 1 - SO] Navegador já redirecionado para o portal DET; encerrando scroll.")
+                return "JA_NO_DET"
             logger.info(f"[FASE 1 - SO] Reforçando descida total da página (tentativa {tentativa})...")
             rolar_pagina_para_baixo_total()
 
@@ -1642,6 +1691,160 @@ def _capturar_caixa_postal_fluxo(
     time.sleep(DELAY_ENTRE_ACOES_S)
 
 
+def _loading_det_ativo(page) -> bool:
+    """
+    Verifica sem rolar a página se o overlay de carregamento do DET
+    (<app-loading><div class="modal">... ou .br-loading) está visível e bloqueando cliques.
+    Não considera o host <app-loading> vazio como ativo quando o modal interno já sumiu.
+    """
+    try:
+        if not page or page.is_closed():
+            return False
+        return bool(page.evaluate("""() => {
+            const visivel = (el) => {
+                const style = window.getComputedStyle(el);
+                if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+                if (parseFloat(style.opacity || '1') <= 0.05) return false;
+                if (style.pointerEvents === 'none') return false;
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            };
+
+            const overlays = document.querySelectorAll('app-loading .modal, app-loading .br-loading, .br-loading');
+            for (const el of overlays) {
+                if (visivel(el)) {
+                    return true;
+                }
+            }
+
+            const host = document.querySelector('app-loading');
+            if (host && visivel(host)) {
+                const centro = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
+                if (centro && host.contains(centro)) {
+                    return true;
+                }
+            }
+            return false;
+        }"""))
+    except Exception:
+        return False
+
+
+def _aguardar_loading_det(
+    page,
+    item_id: str,
+    contexto: str = "",
+    timeout_s: float = TIMEOUT_LOADING_DET_S,
+    stop_event: Optional[threading.Event] = None,
+) -> bool:
+    """
+    Aguarda silenciosamente (sem rolar a tela) o overlay <app-loading> do DET desaparecer,
+    suportando até `timeout_s` segundos (padrão 60s) em períodos de instabilidade.
+    Quando não há loading ativo, retorna imediatamente sem sleeps desnecessários.
+    """
+    inicio = time.time()
+    ultimo_log = 0.0
+    ultima_checagem_sessao = 0.0
+    viu_loading = False
+
+    while True:
+        if stop_event and stop_event.is_set():
+            return False
+
+        if not _loading_det_ativo(page):
+            if not viu_loading:
+                return True
+            time.sleep(0.15)
+            if not _loading_det_ativo(page):
+                return True
+
+        viu_loading = True
+        decorrido = time.time() - inicio
+        if decorrido >= timeout_s:
+            logger.warning(
+                f"[{item_id}] [INSTABILIDADE] Portal DET permaneceu em carregamento ({contexto or 'loading'}) "
+                f"por {int(timeout_s)}s."
+            )
+            return False
+
+        if decorrido - ultima_checagem_sessao >= 2.0:
+            ultima_checagem_sessao = decorrido
+            if sessao_det_expirada(page):
+                return False
+
+        if decorrido >= 10.0 and (decorrido - ultimo_log) >= 15.0:
+            ultimo_log = decorrido
+            logger.info(
+                f"[{item_id}] [AGUARDE] Portal DET carregando ({contexto or 'aguardando resposta'})... "
+                f"{int(decorrido)}s/{int(timeout_s)}s"
+            )
+
+        time.sleep(0.4)
+
+
+def _clicar_elemento_estavel(
+    page,
+    locator,
+    item_id: str,
+    nome_elemento: str,
+    timeout_visivel_ms: int = 60000,
+    timeout_loading_s: float = TIMEOUT_LOADING_DET_S,
+    stop_event: Optional[threading.Event] = None,
+):
+    """
+    Aguarda o fim de qualquer <app-loading> (até 60s por padrão) sem ficar subindo/descendo a página,
+    verifica visibilidade, só rola uma única vez se o elemento estiver fora da área visível
+    (ex.: monitores menores) e dispara o clique com timeout curto por tentativa para não prender 15s.
+    """
+    if not _aguardar_loading_det(
+        page, item_id, f"antes de clicar em {nome_elemento}", timeout_s=timeout_loading_s, stop_event=stop_event
+    ):
+        raise TimeoutError(
+            f"Portal DET permaneceu carregando por {int(timeout_loading_s)}s antes de '{nome_elemento}'."
+        )
+
+    locator.wait_for(state="visible", timeout=timeout_visivel_ms)
+
+    # Só rola a página se o elemento realmente estiver fora da viewport atual
+    try:
+        fora_da_tela = locator.evaluate("""el => {
+            const r = el.getBoundingClientRect();
+            const vh = window.innerHeight || document.documentElement.clientHeight;
+            const vw = window.innerWidth || document.documentElement.clientWidth;
+            return r.top < 0 || r.bottom > vh || r.left < 0 || r.right > vw;
+        }""")
+        if fora_da_tela:
+            locator.evaluate("el => el.scrollIntoView({ block: 'center', inline: 'nearest' })")
+            time.sleep(0.2)
+    except Exception:
+        pass
+
+    timeouts_clique = (3000, 8000, 12000)
+    for tentativa_clique, click_timeout in enumerate(timeouts_clique):
+        if tentativa_clique > 0:
+            if not _aguardar_loading_det(
+                page, item_id, f"estabilizando {nome_elemento}", timeout_s=timeout_loading_s, stop_event=stop_event
+            ):
+                raise TimeoutError(
+                    f"Portal DET permaneceu carregando por {int(timeout_loading_s)}s ao clicar em '{nome_elemento}'."
+                )
+        try:
+            locator.click(timeout=click_timeout)
+            return
+        except Exception as e_click:
+            msg_err = str(e_click).lower()
+            eh_transitorio = any(
+                k in msg_err
+                for k in ("app-loading", "intercepts pointer events", "detached", "timeout")
+            )
+            if tentativa_clique < len(timeouts_clique) - 1 and eh_transitorio:
+                logger.info(
+                    f"[{item_id}] [AGUARDE] '{nome_elemento}' ainda estabilizando; aguardando fim do carregamento..."
+                )
+                continue
+            raise
+
+
 def _obter_container_modal_trocar_perfil(page):
     """Retorna o locator do modal 'Trocar Perfil' quando aberto, ou None."""
     seletores_modal = [
@@ -1864,44 +2067,96 @@ def _ler_mensagem_erro_modal_trocar_perfil(page) -> tuple[Optional[str], str]:
     """
     Inspeciona alertas/mensagens de validação exclusivamente dentro do modal 'Trocar Perfil'
     (ou em componentes de alerta visíveis) e classifica o retorno do DET.
+    Usa leitura direta via JS no navegador real para evitar dezenas de chamadas IPC por tick.
     """
-    modal = _obter_container_modal_trocar_perfil(page)
-    escopo = modal if modal is not None else page
-
     textos_alerta: list[str] = []
-    seletores_alerta = [
-        ".br-message .content",
-        ".br-message .message-body",
-        ".br-message.danger",
-        ".br-message.is-danger",
-        ".br-message",
-        "br-message",
-        ".feedback.danger",
-        ".invalid-feedback",
-        "[role='alert']",
-        ".alert-danger",
-        ".message-body",
-        ".feedback",
-    ]
-    for sel in seletores_alerta:
-        try:
-            locs = escopo.locator(sel)
-            for i in range(locs.count()):
-                el = locs.nth(i)
-                if el.is_visible():
-                    txt = _limpar_texto_alerta_det(el.inner_text() or "")
-                    if txt and txt not in textos_alerta:
-                        textos_alerta.append(txt)
-        except Exception:
-            pass
 
-    if not textos_alerta and modal is not None:
-        try:
-            txt_modal = _limpar_texto_alerta_det(modal.inner_text() or "")
-            if txt_modal:
-                textos_alerta.append(txt_modal)
-        except Exception:
-            pass
+    try:
+        res_js = page.evaluate("""() => {
+            const visivel = (el) => {
+                if (!el) return false;
+                const s = window.getComputedStyle(el);
+                if (!s || s.display === 'none' || s.visibility === 'hidden') return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            const modalSels = [
+                'div.br-modal', '.modal-content', '[role="dialog"]', '.br-modal-content', '.modal'
+            ];
+            let modal = null;
+            for (const s of modalSels) {
+                const cand = Array.from(document.querySelectorAll(s)).find(
+                    el => visivel(el) && (el.innerText || '').includes('Trocar Perfil')
+                );
+                if (cand) { modal = cand; break; }
+            }
+            if (!modal) return { usado: true, textos: [] };
+
+            const alertSels = [
+                '.br-message .content', '.br-message .message-body', '.br-message.danger',
+                '.br-message.is-danger', '.br-message', 'br-message', '.feedback.danger',
+                '.invalid-feedback', '[role="alert"]', '.alert-danger', '.message-body', '.feedback'
+            ];
+            const textos = [];
+            for (const s of alertSels) {
+                for (const el of modal.querySelectorAll(s)) {
+                    if (visivel(el)) {
+                        const t = (el.innerText || '').trim();
+                        if (t && !textos.includes(t)) textos.push(t);
+                    }
+                }
+            }
+            if (!textos.length) {
+                const tModal = (modal.innerText || '').trim();
+                if (tModal) textos.push(tModal);
+            }
+            return { usado: true, textos };
+        }""")
+        if isinstance(res_js, dict) and res_js.get("usado"):
+            for raw in res_js.get("textos") or []:
+                txt = _limpar_texto_alerta_det(raw)
+                if txt and txt not in textos_alerta:
+                    textos_alerta.append(txt)
+    except Exception:
+        pass
+
+    if not textos_alerta:
+        modal = _obter_container_modal_trocar_perfil(page)
+        escopo = modal if modal is not None else page
+
+        seletores_alerta = [
+            ".br-message .content",
+            ".br-message .message-body",
+            ".br-message.danger",
+            ".br-message.is-danger",
+            ".br-message",
+            "br-message",
+            ".feedback.danger",
+            ".invalid-feedback",
+            "[role='alert']",
+            ".alert-danger",
+            ".message-body",
+            ".feedback",
+        ]
+        for sel in seletores_alerta:
+            try:
+                locs = escopo.locator(sel)
+                for i in range(locs.count()):
+                    el = locs.nth(i)
+                    if el.is_visible():
+                        txt = _limpar_texto_alerta_det(el.inner_text() or "")
+                        if txt and txt not in textos_alerta:
+                            textos_alerta.append(txt)
+            except Exception:
+                pass
+
+        if not textos_alerta and modal is not None:
+            try:
+                txt_modal = _limpar_texto_alerta_det(modal.inner_text() or "")
+                if txt_modal:
+                    textos_alerta.append(txt_modal)
+            except Exception:
+                pass
 
     padrao_proprio = re.compile(
         r"(cnpj|cpf)?\s*deve\s+ser\s+diferente\s+do\s+usu[aá]rio\s+logado",
@@ -1952,6 +2207,127 @@ def _aguardar_resultado_trocar_perfil(page, timeout_s: float = 8.0) -> tuple[str
     return "TIMEOUT", "Tempo limite aguardando resposta ao trocar perfil no DET"
 
 
+MSG_PADRAO_PRIMEIRO_ACESSO = (
+    "Ao acessar o sistema pela primeira vez, é necessário cadastrar a frase de segurança "
+    "e, pelo menos, um e-mail para prosseguir."
+)
+
+
+def _detectar_primeiro_acesso_cadastro(page) -> tuple[bool, str]:
+    """
+    Detecta quando o portal DET redireciona para '/cadastro' (Dados Cadastrais)
+    exigindo frase de segurança e e-mail no primeiro acesso do empregador.
+    """
+    try:
+        if page is None or page.is_closed():
+            return False, ""
+        url_atual = (page.url or "").lower()
+    except Exception:
+        return False, ""
+
+    eh_url_cadastro = "/cadastro" in url_atual
+    try:
+        info_dom = page.evaluate(
+            """() => {
+                const body = document.body ? (document.body.innerText || '') : '';
+                const alertas = Array.from(document.querySelectorAll(
+                    '.br-message, .alert, [role="alert"], .mensagem, .warning'
+                )).map(el => (el.innerText || '').trim()).filter(Boolean);
+                return { body, alertas };
+            }"""
+        )
+    except Exception:
+        info_dom = {}
+
+    if not isinstance(info_dom, dict):
+        info_dom = {}
+
+    body_texto = str(info_dom.get("body") or "")
+    body_lower = body_texto.lower()
+    alertas = [str(a).strip() for a in (info_dom.get("alertas") or []) if str(a).strip()]
+
+    termos_primeiro_acesso = (
+        "ao acessar o sistema pela primeira vez",
+        "cadastrar a frase de segurança",
+        "frase de segurança e, pelo menos, um e-mail",
+    )
+    tem_banner = any(t in body_lower for t in termos_primeiro_acesso)
+    tem_dados_cadastrais = (
+        "dados cadastrais" in body_lower and "frase de segurança" in body_lower
+    )
+
+    if not (eh_url_cadastro or tem_banner or tem_dados_cadastrais):
+        return False, ""
+
+    for alerta in alertas:
+        alerta_limpo = _limpar_texto_alerta_det(alerta)
+        alerta_lower = alerta_limpo.lower()
+        if any(t in alerta_lower for t in termos_primeiro_acesso):
+            return True, alerta_limpo
+
+    for linha in body_texto.splitlines():
+        linha_limpa = _limpar_texto_alerta_det(linha)
+        if any(t in linha_limpa.lower() for t in termos_primeiro_acesso):
+            return True, linha_limpa
+
+    return True, MSG_PADRAO_PRIMEIRO_ACESSO
+
+
+def _limpar_prints_erro_item(pasta_item: Optional[Path]) -> int:
+    """Remove capturas de erro anteriores (`erro_*`) na pasta do CNPJ para evitar prints duplicados."""
+    if not pasta_item or not pasta_item.exists():
+        return 0
+    removidos = 0
+    for arq in list(pasta_item.iterdir()):
+        try:
+            if arq.is_file() and arq.name.lower().startswith("erro_") and arq.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                arq.unlink()
+                removidos += 1
+        except Exception:
+            pass
+    return removidos
+
+
+def _capturar_print_primeiro_acesso(
+    page,
+    item_id: str,
+    nome_empresa: str,
+    screenshots_dir: Path,
+) -> Optional[Path]:
+    """Captura exatamente 1 print limpo da tela '/cadastro' (primeiro acesso) na pasta do CNPJ."""
+    try:
+        pasta_item = screenshots_dir / montar_nome_pasta_com_cnpj(nome_empresa, item_id)
+        pasta_item.mkdir(parents=True, exist_ok=True)
+        _limpar_prints_erro_item(pasta_item)
+        rolar_pagina_para_o_topo(page)
+        _limpar_tooltips_e_cursor(page, espera_s=0.15)
+        doc_arquivo = re.sub(r"\D", "", str(item_id or "")) or sanitizar_nome_pasta(item_id, max_len=14)
+        caminho_print = garantir_caminho_seguro(pasta_item / f"{doc_arquivo}_primeiro_acesso.jpg")
+        page.screenshot(path=str(caminho_print), type="jpeg")
+        logger.info(f"[{item_id}] [COMPROVANTE] Print único de primeiro acesso (/cadastro) salvo em: {caminho_print.name}")
+        return caminho_print
+    except Exception as e:
+        logger.warning(f"[{item_id}] [COMPROVANTE] Falha ao salvar print de primeiro acesso: {e}")
+        return None
+
+
+def _finalizar_primeiro_acesso_cadastro(
+    page,
+    item_id: str,
+    nome_empresa: str,
+    screenshots_dir: Path,
+    detalhe_cadastro: str = "",
+) -> tuple[bool, str, str]:
+    """Registra o bloqueio de primeiro acesso (/cadastro), salva 1 print e pula o CNPJ."""
+    detalhe_final = (detalhe_cadastro or MSG_PADRAO_PRIMEIRO_ACESSO).strip()
+    _capturar_print_primeiro_acesso(page, item_id, nome_empresa, screenshots_dir)
+    logger.warning(
+        f"[{item_id}] [CADASTRO] Primeiro acesso pendente no DET (/cadastro): {detalhe_final} "
+        "CNPJ pulado sem contabilizar falha técnica."
+    )
+    return False, "PRIMEIRO_ACESSO_CADASTRO", detalhe_final
+
+
 def processar_item_det(
     page,
     item_id: str,
@@ -1993,6 +2369,22 @@ def processar_item_det(
             return False, "SESSAO_EXPIRADA", "Sessão do DET/Gov.br expirada ou fechada"
 
         _marcar_etapa("Aguardando a tela de serviços")
+        if not _aguardar_loading_det(
+            page, item_id, "tela de Serviços", timeout_s=TIMEOUT_LOADING_DET_S, stop_event=stop_event
+        ):
+            if sessao_det_expirada(page):
+                return False, "SESSAO_EXPIRADA", "Sessão do DET/Gov.br expirada durante carregamento de Serviços"
+            primeiro_acesso, detalhe_cad = _detectar_primeiro_acesso_cadastro(page)
+            if primeiro_acesso:
+                return _finalizar_primeiro_acesso_cadastro(
+                    page, item_id, nome_empresa, screenshots_dir, detalhe_cad
+                )
+            raise TimeoutError(f"Tela de Serviços permaneceu em carregamento por {int(TIMEOUT_LOADING_DET_S)}s.")
+        primeiro_acesso, detalhe_cad = _detectar_primeiro_acesso_cadastro(page)
+        if primeiro_acesso:
+            return _finalizar_primeiro_acesso_cadastro(
+                page, item_id, nome_empresa, screenshots_dir, detalhe_cad
+            )
         page.locator(".cardListItem:has(span.title:has-text('CAIXA POSTAL'))").wait_for(state="visible", timeout=60000)
         time.sleep(DELAY_ENTRE_ACOES_S)
         rolar_pagina_para_o_topo(page)
@@ -2007,19 +2399,27 @@ def processar_item_det(
         elif eh_proprio_certificado and perfil_ref[0] > 0:
             _marcar_etapa("Retornando ao perfil próprio do certificado")
             btn_trocar_perfil = page.locator("button:has-text('Trocar Perfil')").first
-            btn_trocar_perfil.wait_for(state="visible", timeout=20000)
-            time.sleep(DELAY_ENTRE_ACOES_S)
-            btn_trocar_perfil.click()
+            _clicar_elemento_estavel(
+                page, btn_trocar_perfil, item_id, "Trocar Perfil", timeout_visivel_ms=60000, stop_event=stop_event
+            )
             time.sleep(1.5)
 
             if _selecionar_opcao_dropdown_perfil(page, "PROPRIO", perfil_ref):
                 modal_atual = _obter_container_modal_trocar_perfil(page)
                 escopo_btn = modal_atual if modal_atual is not None else page
                 escopo_btn.locator("button:has-text('Selecionar')").first.click()
-                res_proprio, msg_proprio = _aguardar_resultado_trocar_perfil(page, timeout_s=8.0)
+                res_proprio, msg_proprio = _aguardar_resultado_trocar_perfil(page, timeout_s=15.0)
                 if res_proprio == "SUCESSO":
                     perfil_ref[0] = 0
                     log_etapa(item_id, etapa, "Perfil retornado para o titular do certificado com sucesso.")
+                    _aguardar_loading_det(
+                        page, item_id, "retornando ao perfil próprio", timeout_s=TIMEOUT_LOADING_DET_S, stop_event=stop_event
+                    )
+                    primeiro_acesso, detalhe_cad = _detectar_primeiro_acesso_cadastro(page)
+                    if primeiro_acesso:
+                        return _finalizar_primeiro_acesso_cadastro(
+                            page, item_id, nome_empresa, screenshots_dir, detalhe_cad
+                        )
                 else:
                     _fechar_modal_trocar_perfil(page)
                     logger.warning(f"[{item_id}] [VALIDAÇÃO] Não foi possível retornar ao perfil próprio: {msg_proprio}")
@@ -2030,9 +2430,9 @@ def processar_item_det(
         else:
             _marcar_etapa("Trocando de perfil")
             btn_trocar_perfil = page.locator("button:has-text('Trocar Perfil')").first
-            btn_trocar_perfil.wait_for(state="visible", timeout=20000)
-            time.sleep(DELAY_ENTRE_ACOES_S)
-            btn_trocar_perfil.click()
+            _clicar_elemento_estavel(
+                page, btn_trocar_perfil, item_id, "Trocar Perfil", timeout_visivel_ms=60000, stop_event=stop_event
+            )
             time.sleep(1.5)
 
             _selecionar_opcao_dropdown_perfil(page, "PROCURADOR", perfil_ref)
@@ -2043,10 +2443,35 @@ def processar_item_det(
             escopo_btn = modal_atual if modal_atual is not None else page
             escopo_btn.locator("button:has-text('Selecionar')").first.click()
 
-            res_perfil, msg_det = _aguardar_resultado_trocar_perfil(page, timeout_s=8.0)
+            res_perfil, msg_det = _aguardar_resultado_trocar_perfil(page, timeout_s=15.0)
 
             if res_perfil == "SUCESSO":
                 perfil_ref[0] = 1
+                if not _aguardar_loading_det(
+                    page, item_id, "aplicando troca de perfil", timeout_s=TIMEOUT_LOADING_DET_S, stop_event=stop_event
+                ):
+                    if sessao_det_expirada(page):
+                        return False, "SESSAO_EXPIRADA", "Sessão expirada após troca de perfil"
+                    primeiro_acesso, detalhe_cad = _detectar_primeiro_acesso_cadastro(page)
+                    if primeiro_acesso:
+                        return _finalizar_primeiro_acesso_cadastro(
+                            page, item_id, nome_empresa, screenshots_dir, detalhe_cad
+                        )
+                    raise TimeoutError(
+                        f"Portal DET permaneceu em carregamento por {int(TIMEOUT_LOADING_DET_S)}s após trocar perfil."
+                    )
+                # Verifica imediatamente após troca de perfil se DET redirecionou para /cadastro (primeiro acesso)
+                card_cp_check = page.locator(".cardListItem:has(span.title:has-text('CAIXA POSTAL'))")
+                if not card_cp_check.is_visible():
+                    for _ in range(4):
+                        primeiro_acesso, detalhe_cad = _detectar_primeiro_acesso_cadastro(page)
+                        if primeiro_acesso:
+                            return _finalizar_primeiro_acesso_cadastro(
+                                page, item_id, nome_empresa, screenshots_dir, detalhe_cad
+                            )
+                        if card_cp_check.is_visible():
+                            break
+                        time.sleep(0.25)
             elif res_perfil == "PROPRIO_USUARIO":
                 if perfil_ref[0] == 0:
                     logger.info(
@@ -2064,11 +2489,14 @@ def processar_item_det(
                         modal_atual = _obter_container_modal_trocar_perfil(page)
                         escopo_btn = modal_atual if modal_atual is not None else page
                         escopo_btn.locator("button:has-text('Selecionar')").first.click()
-                        res_p2, _ = _aguardar_resultado_trocar_perfil(page, timeout_s=8.0)
+                        res_p2, _ = _aguardar_resultado_trocar_perfil(page, timeout_s=15.0)
                         if res_p2 == "SUCESSO":
                             perfil_ref[0] = 0
                             trocou_para_proprio = True
                             log_etapa(item_id, etapa, "Alternado para perfil próprio com sucesso; prosseguindo com capturas.")
+                            _aguardar_loading_det(
+                                page, item_id, "alternando para perfil próprio", timeout_s=TIMEOUT_LOADING_DET_S, stop_event=stop_event
+                            )
                     if not trocou_para_proprio:
                         _fechar_modal_trocar_perfil(page)
                         logger.warning(f"[{item_id}] [VALIDAÇÃO] {msg_det} (não foi possível alternar para perfil próprio).")
@@ -2103,15 +2531,17 @@ def processar_item_det(
         pasta_caixa_postal.mkdir(parents=True, exist_ok=True)
         pasta_notificacao.mkdir(parents=True, exist_ok=True)
         pasta_arquivos_baixados.mkdir(parents=True, exist_ok=True)
-        time.sleep(DELAY_ENTRE_ACOES_S)
 
         # --- CAIXA POSTAL ---
         _marcar_etapa("Abrindo a Caixa Postal")
-        time.sleep(DELAY_ENTRE_ACOES_S)
         card_cp = page.locator(".cardListItem:has(span.title:has-text('CAIXA POSTAL'))")
-        card_cp.wait_for(state="visible", timeout=30000)
-        card_cp.click()
-        time.sleep(2)
+        _clicar_elemento_estavel(
+            page, card_cp, item_id, "CAIXA POSTAL", timeout_visivel_ms=60000, stop_event=stop_event
+        )
+        _aguardar_loading_det(
+            page, item_id, "carregando Caixa Postal", timeout_s=TIMEOUT_LOADING_DET_S, stop_event=stop_event
+        )
+        time.sleep(1.5)
 
         # Aguarda a tela da Caixa Postal carregar
         try:
@@ -2164,9 +2594,12 @@ def processar_item_det(
         # --- NOTIFICAÇÃO ---
         etapa = "Abrindo a tela de Notificação"
         card_notificacao = page.locator(".cardListItem:has(span.title:has-text('NOTIFICAÇÃO'))")
-        card_notificacao.wait_for(state="visible", timeout=60000)
-        time.sleep(DELAY_ENTRE_ACOES_S)
-        card_notificacao.click()
+        _clicar_elemento_estavel(
+            page, card_notificacao, item_id, "NOTIFICAÇÃO", timeout_visivel_ms=60000, stop_event=stop_event
+        )
+        _aguardar_loading_det(
+            page, item_id, "carregando Notificações", timeout_s=TIMEOUT_LOADING_DET_S, stop_event=stop_event
+        )
         time.sleep(DELAY_ENTRE_ACOES_S)
 
         etapa = "Verificando tela de Notificações"
@@ -2549,8 +2982,9 @@ def processar_item_det(
         time.sleep(DELAY_ENTRE_ACOES_S)
         rolar_pagina_para_o_topo(page)
 
-        # Limpeza de diretórios vazios e contabilização
+        # Limpeza de diretórios vazios e eventuais prints de erro de tentativa anterior recuperada
         etapa = "Limpando subpastas vazias"
+        _limpar_prints_erro_item(pasta_item)
         remover_pastas_vazias_do_item(pasta_item)
 
         arquivos_guardados = list(pasta_item.rglob("*")) if pasta_item.exists() else []
@@ -2567,15 +3001,21 @@ def processar_item_det(
             logger.warning(f"[{item_id}] [{etapa_atual}] Sessão do DET/Gov.br expirada ou fechada detectada: {e}")
             return False, "SESSAO_EXPIRADA", f"Sessão expirada na etapa '{etapa_atual}': {e}"
 
+        primeiro_acesso, detalhe_cad = _detectar_primeiro_acesso_cadastro(page)
+        if primeiro_acesso:
+            return _finalizar_primeiro_acesso_cadastro(
+                page, item_id, nome_empresa, screenshots_dir, detalhe_cad
+            )
+
         logger.error(f"[{item_id}] [{etapa_atual}] Falha crítica: {e}")
         try:
             pasta_erro = pasta_item if pasta_item is not None else (
                 screenshots_dir / montar_nome_pasta_com_cnpj(nome_empresa, item_id)
             )
             pasta_erro.mkdir(parents=True, exist_ok=True)
-            caminho_erro_item = garantir_caminho_seguro(
-                pasta_erro / f"erro_{sanitizar_nome_pasta(etapa_atual, max_len=25)}.jpg"
-            )
+            _limpar_prints_erro_item(pasta_erro)
+            _limpar_tooltips_e_cursor(page, espera_s=0.15)
+            caminho_erro_item = garantir_caminho_seguro(pasta_erro / "erro_execucao.jpg")
             page.screenshot(path=str(caminho_erro_item), type="jpeg")
             logger.info(f"[{item_id}] [COMPROVANTE] Screenshot do erro salvo em: {caminho_erro_item.name}")
         except Exception:
@@ -2624,10 +3064,26 @@ def processar_item_det_com_retry(
     if not sucesso and status_code == "FALHA_SISTEMA":
         if stop_event and stop_event.is_set():
             return sucesso, status_code, detalhe
-        logger.warning(f"[{item_id}] [RETRY] Tentando reprocessamento imediato (1 retry) do CNPJ...")
+        logger.warning(
+            f"[{item_id}] [RETRY] Falha/instabilidade detectada. Recarregando a página do DET e tentando novamente (1/1)..."
+        )
         try:
-            page.goto(URL_SERVICOS, timeout=45000)
-            time.sleep(2)
+            url_atual = ""
+            try:
+                url_atual = (page.url or "").lower()
+            except Exception:
+                pass
+            if "/servicos" in url_atual:
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=60000)
+                except Exception:
+                    page.goto(URL_SERVICOS, timeout=60000)
+            else:
+                page.goto(URL_SERVICOS, timeout=60000)
+            _aguardar_loading_det(
+                page, item_id, "recarregando Serviços para retry", timeout_s=TIMEOUT_LOADING_DET_S, stop_event=stop_event
+            )
+            time.sleep(1.5)
             rolar_pagina_para_o_topo(page)
             sucesso, status_code, detalhe = processar_item_det(
                 page=page,
@@ -2643,7 +3099,7 @@ def processar_item_det_com_retry(
                 eh_proprio_certificado=eh_proprio_certificado,
             )
             if sucesso:
-                detalhe = f"{detalhe} (recuperado no retry imediato)"
+                detalhe = f"{detalhe} (recuperado no retry após recarregar página)"
         except Exception as e_ret:
             detalhe = f"Falha persistente após retry imediato: {e_ret}"
 
@@ -2730,6 +3186,7 @@ def salvar_relatorio_execucao(base_dir: Path, execucao_dt_str: str, itens: list[
             status_cell.fill = fill_sucesso
         elif it.status_final in (
             "EXIGE_2FA",
+            "PRIMEIRO_ACESSO_CADASTRO",
             "CERTIFICADO_NAO_INSTALADO",
             "CERTIFICADO_EXPIRADO",
             "CNPJ_IGUAL_USUARIO_LOGADO",
@@ -3098,10 +3555,15 @@ def abrir_sessao_det_certificado(
                 if stop_event and stop_event.is_set():
                     break
 
-                if not clicar_botao_certificado_garantido(timeout_segundos=30):
+                res_cert = clicar_botao_certificado_garantido(timeout_segundos=30)
+                if not res_cert:
                     logger.warning("[LOGIN] Não foi possível localizar 'Seu certificado digital'.")
                     falha_portal = True
                     motivo_falha_portal = "Opção 'Seu certificado digital' não encontrada"
+                    break
+
+                if res_cert == "JA_NO_DET":
+                    logger.info("[LOGIN] Sessão redirecionada diretamente ao DET; prosseguindo para validação via Playwright.")
                     break
 
                 if stop_event and stop_event.is_set():
@@ -3292,7 +3754,7 @@ def abrir_sessao_det_certificado(
                     motivo_falha_portal = "Erro inesperado ao processar a requisição no DET"
                     break
 
-                # 3. Verifica se houve sucesso de login e chegada no DET (/servicos com card CAIXA POSTAL)
+                # 3. Verifica se houve sucesso de login e chegada no DET (/servicos com card CAIXA POSTAL ou tela /cadastro)
                 for p in reversed(context.pages):
                     if not p.is_closed():
                         try:
@@ -3300,6 +3762,10 @@ def abrir_sessao_det_certificado(
                             if "det.sit.trabalho.gov.br" in url_p or "/servicos" in url_p:
                                 card = p.locator(".cardListItem:has(span.title:has-text('CAIXA POSTAL'))")
                                 if card.is_visible():
+                                    page = p
+                                    sessao_estabelecida = True
+                                    break
+                                if not _loading_det_ativo(p) and _detectar_primeiro_acesso_cadastro(p)[0]:
                                     page = p
                                     sessao_estabelecida = True
                                     break
@@ -3654,6 +4120,52 @@ def processar_sessao_certificado(
                     total_itens,
                     f"R{rodada}: Item {idx_atual}/{total_itens} ({item_id}) - {status_code}",
                 )
+
+            if status_code == "PRIMEIRO_ACESSO_CADASTRO" and not (stop_event and stop_event.is_set()):
+                itens_restantes = [c for c in lista_cnpjs[idx_lista + 1:] if c and c.strip()]
+                if itens_restantes:
+                    if perfil_ref[0] == 0:
+                        logger.warning(
+                            f"[{item_id}] [CADASTRO] Bloqueio de primeiro acesso ocorreu no perfil titular do certificado "
+                            f"'{nome_cert_exibicao}'. Marcando {len(itens_restantes)} item(ns) restante(s) e encerrando grupo."
+                        )
+                        _marcar_itens_grupo_status(
+                            lista_cnpjs_pendentes=itens_restantes,
+                            mapa_itens=mapa_itens,
+                            rodada=rodada,
+                            status_code="PRIMEIRO_ACESSO_CADASTRO",
+                            msg=(
+                                f"Certificado titular '{nome_cert_exibicao}' exige primeiro acesso (/cadastro) "
+                                "antes de trocar perfil no DET"
+                            ),
+                            item_global_counter=item_global_counter,
+                            total_itens=total_itens,
+                            texto_progresso=f"Grupo {num_grupo}/{total_grupos} pausado: primeiro acesso pendente no titular",
+                            progress_callback=progress_callback,
+                            cert_chave_mapa=cert_chave_mapa,
+                        )
+                        try:
+                            salvar_relatorio_execucao(base_dir, execucao_dt_str, list(mapa_itens.values()))
+                        except Exception:
+                            pass
+                        break
+
+                    logger.info(
+                        f"[{item_id}] [CADASTRO] CNPJ pulado por primeiro acesso pendente (/cadastro). "
+                        f"Reiniciando sessão do certificado '{nome_cert_exibicao}' para destravar o navegador e "
+                        f"continuar nos próximos {len(itens_restantes)} CNPJ(s)..."
+                    )
+                    encerrar_sessao_det_navegador(
+                        playwright_mgr, browser, context, page, nome_cert_exibicao, fazer_logout=True
+                    )
+                    playwright_mgr = browser = context = page = None
+                    time.sleep(2)
+
+                    sucesso_login, playwright_mgr, browser, context, page = _abrir_sessao(lista_cnpjs[idx_lista + 1:])
+                    if not sucesso_login:
+                        return False
+                    perfil_ref = [0]
+                    time.sleep(DELAY_ENTRE_ACOES_S)
 
         return True
 
