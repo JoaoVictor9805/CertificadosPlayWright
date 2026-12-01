@@ -753,13 +753,154 @@ def verificar_2fa_em_todas_paginas(context) -> tuple[bool, Optional[any]]:
     return False, None
 
 
-def clicar_botao_govbr_garantido(timeout_segundos: int = 25) -> bool:
+def _chrome_automacao_ativo() -> bool:
+    """Verifica se o processo ou alguma janela do Chrome da automação ainda está aberta."""
+    if CHROME_PROC is not None:
+        try:
+            if CHROME_PROC.poll() is None:
+                return True
+        except Exception:
+            pass
+    try:
+        desktop = Desktop(backend="uia")
+        for win in desktop.windows():
+            titulo = (win.window_text() or "").lower()
+            if not titulo or any(ignorar in titulo for ignorar in [
+                "antigravity", "visual studio code", "vscode", "microsoft edge", "msedge",
+                "agendador de tarefas", "task scheduler"
+            ]):
+                continue
+            if win.class_name() == "Chrome_WidgetWin_1":
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _janela_popup_certificado_visivel() -> bool:
+    """Verifica via UIA se o popup nativo de seleção de certificado está visível."""
+    try:
+        desktop = Desktop(backend="uia")
+        for win in desktop.windows():
+            titulo = (win.window_text() or "").lower()
+            if not titulo or any(ignorar in titulo for ignorar in [
+                "antigravity", "visual studio code", "vscode", "microsoft edge", "msedge",
+                "agendador de tarefas", "task scheduler"
+            ]):
+                continue
+            palavras_chave = [
+                "selecionar um certificado", "selecione um certificado",
+                "segurança do windows", "windows security",
+            ]
+            if any(k in titulo for k in palavras_chave):
+                return True
+            if any(k in titulo for k in ["gov.br", "acesse sua conta", "certificado"]):
+                if win.descendants(control_type="Button", title="OK") and win.descendants(control_type="ListItem"):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def aguardar_resolucao_captcha_usuario(
+    contexto_etapa: str = "",
+    timeout_segundos: int = 600,
+    stop_event: Optional[threading.Event] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    item_atual: int = 0,
+    total_itens: int = 0,
+) -> bool:
+    """
+    Aguarda o usuário preencher/resolver manualmente o desafio hCaptcha na janela do Chrome
+    sem fechar o navegador, retomando a automação assim que o desafio for concluído.
+    """
+    logger.warning("=" * 80)
+    logger.warning(f"[CAPTCHA] Desafio hCaptcha detectado ({contexto_etapa or 'login gov.br'})!")
+    logger.warning("[CAPTCHA] A janela permanecerá aberta. Por favor, preencha o captcha no navegador para continuar...")
+    logger.warning("=" * 80)
+
+    if progress_callback:
+        try:
+            progress_callback(
+                item_atual,
+                total_itens,
+                "Captcha detectado! Preencha o captcha no navegador para continuar...",
+            )
+        except Exception:
+            pass
+
+    try:
+        import winsound
+        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+    except Exception:
+        pass
+
+    fim = time.time() + timeout_segundos
+    ausencias_consecutivas = 0
+    ultimo_aviso = time.time()
+
+    while time.time() < fim:
+        if stop_event and stop_event.is_set():
+            logger.warning("[CAPTCHA] Aguardo interrompido por solicitação de parada.")
+            return False
+
+        if not _chrome_automacao_ativo():
+            logger.warning("[CAPTCHA] Janela do Chrome foi fechada durante a espera do captcha.")
+            return False
+
+        if _janela_chrome_ja_no_det() or _janela_popup_certificado_visivel() or detectar_presenca_2fa_uia():
+            logger.info("[CAPTCHA] Fluxo avançou após resolução do captcha! Retomando automação...")
+            time.sleep(1.0)
+            return True
+
+        if not detectar_presenca_captcha():
+            ausencias_consecutivas += 1
+            if ausencias_consecutivas >= 3:
+                logger.info("[CAPTCHA] Desafio hCaptcha resolvido pelo usuário! Continuando automação...")
+                time.sleep(1.0)
+                return True
+        else:
+            ausencias_consecutivas = 0
+
+        if time.time() - ultimo_aviso >= 20:
+            restante = int(fim - time.time())
+            logger.info(f"[CAPTCHA] Aguardando preenchimento do captcha pelo usuário... ({restante}s restantes)")
+            ultimo_aviso = time.time()
+
+        time.sleep(1.0)
+
+    logger.error(f"[CAPTCHA] Tempo limite ({timeout_segundos}s) esgotado aguardando resolução do captcha pelo usuário.")
+    return False
+
+
+def clicar_botao_govbr_garantido(
+    timeout_segundos: int = 25,
+    stop_event: Optional[threading.Event] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    item_atual: int = 0,
+    total_itens: int = 0,
+) -> bool:
     """
     Localiza e clica no botão 'Entrar com gov.br', garantindo que o clique
     realmente acionou a transição de tela.
     """
     fim = time.time() + timeout_segundos
     while time.time() < fim:
+        if stop_event and stop_event.is_set():
+            return False
+
+        if detectar_presenca_captcha():
+            if not aguardar_resolucao_captcha_usuario(
+                contexto_etapa="antes de clicar em 'Entrar com gov.br'",
+                stop_event=stop_event,
+                progress_callback=progress_callback,
+                item_atual=item_atual,
+                total_itens=total_itens,
+            ):
+                raise CaptchaDetectadoException("Captcha não resolvido na tela inicial.")
+            fim = time.time() + timeout_segundos
+            continue
+
         pos = localizar_imagem(IMG_GOVBR, confidence=0.8)
         if pos:
             logger.info(f"[FASE 1 - SO] 'Entrar com gov.br' localizado em ({pos.x}, {pos.y}). Clicando...")
@@ -825,12 +966,18 @@ def _janela_chrome_ja_no_det() -> bool:
     return False
 
 
-def clicar_botao_certificado_garantido(timeout_segundos: int = 30):
+def clicar_botao_certificado_garantido(
+    timeout_segundos: int = 30,
+    stop_event: Optional[threading.Event] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    item_atual: int = 0,
+    total_itens: int = 0,
+):
     """
     Aguarda e clica em 'Seu certificado digital' na tela do sso.acesso.gov.br.
     Necessariamente desce a tela toda antes de localizar e clicar na imagem do print.
     Se o navegador já tiver sido redirecionado ao DET, retorna 'JA_NO_DET' sem rolar a página.
-    Se detectar captcha, levanta CaptchaDetectadoException imediatamente.
+    Se detectar captcha, aguarda o usuário preencher/resolver manualmente na tela aberta e retoma o fluxo.
     """
     logger.info(f"[FASE 1 - SO] Preparando tela para 'Seu certificado digital' (timeout={timeout_segundos}s)...")
 
@@ -848,6 +995,9 @@ def clicar_botao_certificado_garantido(timeout_segundos: int = 30):
     tentativa = 0
 
     while time.time() < fim:
+        if stop_event and stop_event.is_set():
+            return False
+
         tentativa += 1
 
         if _janela_chrome_ja_no_det():
@@ -855,7 +1005,24 @@ def clicar_botao_certificado_garantido(timeout_segundos: int = 30):
             return "JA_NO_DET"
 
         if detectar_presenca_captcha():
-            raise CaptchaDetectadoException("hCaptcha detectado na tela do gov.br antes de selecionar certificado.")
+            if not aguardar_resolucao_captcha_usuario(
+                contexto_etapa="antes de selecionar certificado",
+                stop_event=stop_event,
+                progress_callback=progress_callback,
+                item_atual=item_atual,
+                total_itens=total_itens,
+            ):
+                raise CaptchaDetectadoException("hCaptcha não resolvido na tela do gov.br antes de selecionar certificado.")
+            if _janela_chrome_ja_no_det():
+                return "JA_NO_DET"
+            if detectar_presenca_2fa_uia():
+                raise VerificacaoDuasEtapasException("Tela de Verificação em duas etapas (2FA) detectada após captcha.")
+            if _janela_popup_certificado_visivel():
+                return True
+            fim = time.time() + timeout_segundos
+            tentativa = 0
+            rolar_pagina_para_baixo_total()
+            continue
 
         if detectar_presenca_2fa_uia():
             raise VerificacaoDuasEtapasException("Tela de Verificação em duas etapas (2FA) detectada na tela do gov.br.")
@@ -867,7 +1034,28 @@ def clicar_botao_certificado_garantido(timeout_segundos: int = 30):
             # Delay estendido para dar tempo ao Windows/Chrome de carregar a lista de certificados
             time.sleep(2.5)
             if detectar_presenca_captcha():
-                raise CaptchaDetectadoException("hCaptcha detectado logo após clicar em 'Seu certificado digital'.")
+                if not aguardar_resolucao_captcha_usuario(
+                    contexto_etapa="após clicar em 'Seu certificado digital'",
+                    stop_event=stop_event,
+                    progress_callback=progress_callback,
+                    item_atual=item_atual,
+                    total_itens=total_itens,
+                ):
+                    raise CaptchaDetectadoException("hCaptcha não resolvido após clicar em 'Seu certificado digital'.")
+                # Aguarda brevemente para ver se o popup ou o DET abriu automaticamente após o captcha
+                for _ in range(8):
+                    if _janela_chrome_ja_no_det():
+                        return "JA_NO_DET"
+                    if detectar_presenca_2fa_uia():
+                        raise VerificacaoDuasEtapasException("Tela de Verificação em duas etapas (2FA) detectada após captcha.")
+                    if _janela_popup_certificado_visivel():
+                        return True
+                    time.sleep(0.5)
+                # Se o botão 'Seu certificado digital' ainda estiver visível, tenta clicar novamente
+                if localizar_imagem(IMG_CERT, confidence=0.75):
+                    fim = time.time() + timeout_segundos
+                    tentativa = 0
+                    continue
             return True
 
         # Troca a verificação anterior: reforça o scroll para descer tudo caso a página ainda não tenha atingido o rodapé
@@ -891,7 +1079,13 @@ def clicar_botao_certificado_garantido(timeout_segundos: int = 30):
     return False
 
 
-def confirmar_popup_certificado(timeout_segundos: int = 25) -> bool:
+def confirmar_popup_certificado(
+    timeout_segundos: int = 25,
+    stop_event: Optional[threading.Event] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    item_atual: int = 0,
+    total_itens: int = 0,
+) -> bool:
     """
     Aguarda o popup nativo de seleção de certificado e clica em OK.
     Tenta por visão computacional (PyAutoGUI) e conta com fallbacks via UIA e ENTER.
@@ -902,10 +1096,27 @@ def confirmar_popup_certificado(timeout_segundos: int = 25) -> bool:
     tentativa = 0
 
     while time.time() < fim:
+        if stop_event and stop_event.is_set():
+            return False
+
         tentativa += 1
 
+        if _janela_chrome_ja_no_det():
+            logger.info("[FASE 1 - SO] Navegador já no DET durante confirmação do certificado.")
+            return True
+
         if detectar_presenca_captcha():
-            raise CaptchaDetectadoException("hCaptcha detectado durante confirmação do popup de certificado.")
+            if not aguardar_resolucao_captcha_usuario(
+                contexto_etapa="durante confirmação do popup de certificado",
+                stop_event=stop_event,
+                progress_callback=progress_callback,
+                item_atual=item_atual,
+                total_itens=total_itens,
+            ):
+                raise CaptchaDetectadoException("hCaptcha não resolvido durante confirmação do popup de certificado.")
+            fim = time.time() + timeout_segundos
+            tentativa = 0
+            continue
 
         # 1. Tenta por imagem (PyAutoGUI)
         pos_ok = localizar_imagem(IMG_OK, confidence=0.7)
@@ -976,7 +1187,14 @@ def confirmar_popup_certificado(timeout_segundos: int = 25) -> bool:
     return True
 
 
-def selecionar_e_confirmar_certificado(termo_busca: str = "", timeout_segundos: int = 25) -> bool:
+def selecionar_e_confirmar_certificado(
+    termo_busca: str = "",
+    timeout_segundos: int = 25,
+    stop_event: Optional[threading.Event] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    item_atual: int = 0,
+    total_itens: int = 0,
+) -> bool:
     """
     Localiza o popup nativo de certificado do Chrome, seleciona o certificado desejado
     pelo nome completo, CNPJ ou termo fornecido (suporta busca e rolagem para listas longas),
@@ -992,10 +1210,32 @@ def selecionar_e_confirmar_certificado(termo_busca: str = "", timeout_segundos: 
     cnpj_busca = extrair_documento_certificado(termo_str)
 
     while time.time() < fim:
+        if stop_event and stop_event.is_set():
+            return False
+
         tentativa += 1
 
+        if _janela_chrome_ja_no_det():
+            logger.info("[CERTIFICADO] Navegador já redirecionado ao DET.")
+            return True
+
         if detectar_presenca_captcha():
-            raise CaptchaDetectadoException("hCaptcha detectado durante o aguardo do popup de certificado.")
+            if not aguardar_resolucao_captcha_usuario(
+                contexto_etapa="durante aguardo do popup de certificado",
+                stop_event=stop_event,
+                progress_callback=progress_callback,
+                item_atual=item_atual,
+                total_itens=total_itens,
+            ):
+                raise CaptchaDetectadoException("hCaptcha não resolvido durante o aguardo do popup de certificado.")
+            if _janela_chrome_ja_no_det():
+                logger.info("[CERTIFICADO] Sessão já redirecionada ao DET após resolução do captcha.")
+                return True
+            if detectar_presenca_2fa_uia():
+                raise VerificacaoDuasEtapasException("Tela de Verificação em duas etapas (2FA) detectada após captcha.")
+            fim = time.time() + timeout_segundos
+            tentativa = 0
+            continue
 
         if detectar_presenca_2fa_uia():
             raise VerificacaoDuasEtapasException("Tela de Verificação em duas etapas (2FA) detectada.")
@@ -1121,6 +1361,13 @@ def selecionar_e_confirmar_certificado(termo_busca: str = "", timeout_segundos: 
                 send_keys("{ENTER}")
                 time.sleep(2.0)
                 return True
+            elif tentativa % 6 == 0:
+                # Se a janela do popup ainda não abriu, verifica se o botão 'Seu certificado digital' reapareceu após um captcha
+                pos_cert_re = localizar_imagem(IMG_CERT, confidence=0.75)
+                if pos_cert_re:
+                    logger.info("[CERTIFICADO] Botão 'Seu certificado digital' detectado na tela; clicando novamente para abrir o popup...")
+                    clicar_robusto(pos_cert_re.x, pos_cert_re.y)
+                    time.sleep(2.0)
 
         except Exception as e:
             logger.warning(f"[CERTIFICADO] Tentativa {tentativa} falhou: {e}")
@@ -1133,7 +1380,13 @@ def selecionar_e_confirmar_certificado(termo_busca: str = "", timeout_segundos: 
         return False
 
     logger.info("[FASE 1 - SO] Fallback: chamando confirmar_popup_certificado padrão...")
-    return confirmar_popup_certificado(timeout_segundos=10)
+    return confirmar_popup_certificado(
+        timeout_segundos=10,
+        stop_event=stop_event,
+        progress_callback=progress_callback,
+        item_atual=item_atual,
+        total_itens=total_itens,
+    )
 
 
 def fechar_navegador(browser=None, context=None, page=None):
@@ -3546,7 +3799,13 @@ def abrir_sessao_det_certificado(
                 if stop_event and stop_event.is_set():
                     break
 
-                if not clicar_botao_govbr_garantido(timeout_segundos=25):
+                if not clicar_botao_govbr_garantido(
+                    timeout_segundos=25,
+                    stop_event=stop_event,
+                    progress_callback=progress_callback,
+                    item_atual=item_global_counter[0],
+                    total_itens=total_itens,
+                ):
                     logger.warning("[LOGIN] Não foi possível localizar o botão 'Entrar com gov.br'.")
                     falha_portal = True
                     motivo_falha_portal = "Botão 'Entrar com gov.br' não encontrado"
@@ -3555,7 +3814,13 @@ def abrir_sessao_det_certificado(
                 if stop_event and stop_event.is_set():
                     break
 
-                res_cert = clicar_botao_certificado_garantido(timeout_segundos=30)
+                res_cert = clicar_botao_certificado_garantido(
+                    timeout_segundos=30,
+                    stop_event=stop_event,
+                    progress_callback=progress_callback,
+                    item_atual=item_global_counter[0],
+                    total_itens=total_itens,
+                )
                 if not res_cert:
                     logger.warning("[LOGIN] Não foi possível localizar 'Seu certificado digital'.")
                     falha_portal = True
@@ -3570,7 +3835,14 @@ def abrir_sessao_det_certificado(
                     break
 
                 # Seleciona o certificado específico do grupo no popup nativo
-                sucesso_cert = selecionar_e_confirmar_certificado(termo_busca=cert_alvo, timeout_segundos=25)
+                sucesso_cert = selecionar_e_confirmar_certificado(
+                    termo_busca=cert_alvo,
+                    timeout_segundos=25,
+                    stop_event=stop_event,
+                    progress_callback=progress_callback,
+                    item_atual=item_global_counter[0],
+                    total_itens=total_itens,
+                )
                 if not sucesso_cert:
                     logger.error(
                         f"[CERTIFICADOS] O certificado '{nome_cert_exibicao}' NÃO foi localizado ou não está instalado no Windows. "
@@ -3620,6 +3892,8 @@ def abrir_sessao_det_certificado(
 
             except CaptchaDetectadoException as e_cap:
                 logger.warning(f"[CAPTCHA] {e_cap}")
+                if stop_event and stop_event.is_set():
+                    break
                 logger.warning(
                     f"[CAPTCHA] Fechando o navegador e tentando novamente (tentativa {tentativa_captcha}/{MAX_TENTATIVAS_CAPTCHA})..."
                 )
@@ -3714,6 +3988,22 @@ def abrir_sessao_det_certificado(
             while time.time() - inicio_espera < timeout_login:
                 if stop_event and stop_event.is_set():
                     break
+
+                # 0. Se surgir hCaptcha durante a transição do login, aguarda o usuário preencher sem fechar
+                if detectar_presenca_captcha():
+                    if aguardar_resolucao_captcha_usuario(
+                        contexto_etapa="após confirmar certificado",
+                        stop_event=stop_event,
+                        progress_callback=progress_callback,
+                        item_atual=item_global_counter[0],
+                        total_itens=total_itens,
+                    ):
+                        inicio_espera = time.time()
+                        continue
+                    else:
+                        falha_portal = True
+                        motivo_falha_portal = "Captcha não resolvido durante redirecionamento de login"
+                        break
 
                 # 1. Verifica se a tela de 2FA surgiu em alguma das páginas do navegador
                 tem_2fa, p_2fa = verificar_2fa_em_todas_paginas(context)
